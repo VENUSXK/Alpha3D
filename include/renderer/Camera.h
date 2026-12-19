@@ -41,7 +41,7 @@ public:
 
     void RebuildView();
 
-    float moveSpeed = 1000.0f;
+    float moveSpeed = 10.0f;
 
 private:
 

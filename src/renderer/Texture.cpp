@@ -4,57 +4,49 @@
 #include "renderer/Texture.h"
 
 #include <cstdio>
+#include <assimp/texture.h>
 
 #include "stb_image.h"
 
 
-unsigned int TextureFromFile(const char* texName, const std::string& dirPath)
-{
-    std::string targetPath = dirPath + '/' + std::string(texName);
-
-    unsigned int textureID;
-    glGenTextures(1, &textureID);
-
-    int width, height, nrComponents;
-    stbi_set_flip_vertically_on_load(false);
-    unsigned char* data = stbi_load(targetPath.c_str(), &width, &height, &nrComponents, 0);
-    if (data)
-    {
-
-        GLenum format1 = GL_RGB, format2 = GL_RGB;
-        GLenum repeat = GL_REPEAT;
-        if (nrComponents == 1)
-            format1 = GL_RED, format2 = GL_RED;
-        else if (nrComponents == 3)
-            format1 = GL_RGB, format2 = GL_RGB;
-        else if (nrComponents == 4)
-            format1 = GL_RGBA, format2 = GL_RGBA;
-
-        glBindTexture(GL_TEXTURE_2D, textureID);
-        glTexImage2D(GL_TEXTURE_2D, 0, format1, width, height, 0, format2, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D);
-
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, repeat);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, repeat);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-        LOG_INFO("Texture loaded at path {}", targetPath);
-        stbi_image_free(data);
+Texture::Texture(aiString tex_name, const std::string& directory, const std::string& typeName, const aiTexture* embedded) {
+    const bool loaded = embedded ? LoadEmbedded(mId, *embedded)
+        : Load2D(mId, directory + '/' + tex_name.C_Str());
+    if (!loaded) {
+        mId = typeName == "normal" ? DefaultTextures::Normal() : DefaultTextures::White();
+        LOG_ERROR("Failed to load model texture '{}'", tex_name.C_Str());
     }
-    else
-    {
-        LOG_ERROR("Texture {} failed to load at path {}", texName, targetPath);
-        stbi_image_free(data);
-    }
-
-    return textureID;
-}
-
-Texture::Texture(aiString tex_name, const std::string& directory, const std::string& typeName) {
-    this->mId = TextureFromFile(tex_name.C_Str(), directory);
     this->mType = typeName;
     this->mName = tex_name.C_Str();
+}
+
+bool Texture::LoadEmbedded(unsigned int& texture, const aiTexture& embedded) {
+    int width = static_cast<int>(embedded.mWidth);
+    int height = static_cast<int>(embedded.mHeight);
+    int channels = 0;
+    unsigned char* decoded = nullptr;
+    const void* pixels = embedded.pcData;
+    GLenum format = GL_BGRA;
+    if (embedded.mHeight == 0) {
+        stbi_set_flip_vertically_on_load(false);
+        decoded = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(embedded.pcData),
+            static_cast<int>(embedded.mWidth), &width, &height, &channels, STBI_rgb_alpha);
+        if (!decoded) return false;
+        pixels = decoded;
+        format = GL_RGBA;
+    }
+    if (!texture) glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    // Color maps are converted from sRGB by the PBR shaders; data maps stay linear.
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, format, GL_UNSIGNED_BYTE, pixels);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    stbi_image_free(decoded);
+    return true;
 }
 
 Texture::Texture(const std::string& path) {

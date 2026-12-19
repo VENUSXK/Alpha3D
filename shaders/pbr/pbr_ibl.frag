@@ -7,6 +7,15 @@ struct Material {
     sampler2D normal_1;
     sampler2D arm_1;
     sampler2D emissive_1;
+    sampler2D occlusion_1;
+    vec3 baseColorFactor;
+    vec3 emissiveFactor;
+    float emissiveStrength;
+    float normalScale;
+    float occlusionStrength;
+    float roughnessFactor;
+    float metallicFactor;
+    bool hasNormalMap;
 }; 
 
 uniform Material material;
@@ -74,18 +83,25 @@ vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
 
 
 
+vec3 srgbToLinear(vec3 value) {
+    return mix(pow((value + 0.055) / 1.055, vec3(2.4)), value / 12.92, lessThanEqual(value, vec3(0.04045)));
+}
+
 void main()
 {
-    vec3 albedo = pow(texture(material.albedo_1, TexCoords).rgb, vec3(2.2));
+    vec3 albedo = srgbToLinear(texture(material.albedo_1, TexCoords).rgb) * material.baseColorFactor;
 
-    vec3 normal = texture(material.normal_1, TexCoords).rgb;
-    normal = normal * 2.0 - 1.0;
-    normal = normalize(TBN * normal);
+    vec3 normal = normalize(Normal);
+    if (material.hasNormalMap) {
+        vec3 tangentNormal = texture(material.normal_1, TexCoords).rgb * 2.0 - 1.0;
+        tangentNormal.xy *= material.normalScale;
+        normal = normalize(TBN * tangentNormal);
+    }
 
     vec3 arm    = texture(material.arm_1, TexCoords).rgb;
-    float ao = arm.r;
-    float roughness = arm.g;
-    float metallic = arm.b;
+    float ao = mix(1.0, texture(material.occlusion_1, TexCoords).r, material.occlusionStrength);
+    float roughness = clamp(arm.g * material.roughnessFactor, 0.04, 1.0);
+    float metallic = clamp(arm.b * material.metallicFactor, 0.0, 1.0);
 
     vec3 light_dir = normalize(lightPos - FragPos);
     vec3 view_dir = normalize(viewPos - FragPos);
@@ -134,12 +150,13 @@ void main()
     vec2 envBRDF = textureLod(brdfLUT, vec2(NdotV, roughness), 0.0).rg;
     vec3 specular = prefilteredColor * (kS_ibl * envBRDF.x + envBRDF.y);
 
-    vec3 ambient = (kD * diffuse + specular);
+    vec3 ambient = (kD * diffuse + specular) * ao;
 
 
     // emissive
 
-    vec3 color = L0 + ambient;
+    vec3 emission = srgbToLinear(texture(material.emissive_1, TexCoords).rgb) * material.emissiveFactor * material.emissiveStrength;
+    vec3 color = L0 + ambient + emission;
 
     if(isLight){
         float emissive = texture(material.emissive_1, TexCoords).r;

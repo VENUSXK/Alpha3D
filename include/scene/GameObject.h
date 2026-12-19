@@ -53,6 +53,7 @@ public:
 
     // Shader
     Model* GetModel() const { return model; }
+    void SetModel(Model* newModel);
     Shader* GetShader() const { return shader; }
     void SetShader(Shader* shader) { this->shader = shader; }
 

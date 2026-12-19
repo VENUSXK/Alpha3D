@@ -8,6 +8,8 @@
 #include "core/opengl.h"
 #include "core/Log.h"
 
+struct aiTexture;
+
 class DefaultTextures {
 public:
     static unsigned int Black() {
@@ -37,9 +39,9 @@ private:
 class Texture {
 public:
     Texture(const std::string&);
-    Texture(aiString, const std::string&, const std::string&);
-    Texture(unsigned int id, const std::string& type) // 新增
-        : mId(id), mType(type) {
+    Texture(aiString, const std::string&, const std::string&, const aiTexture* embedded = nullptr);
+    Texture(unsigned int id, const std::string& type, aiString name = {})
+        : mId(id), mType(type), mName(name) {
     }
 
     ~Texture();
@@ -48,11 +50,12 @@ public:
     aiString GetTexName() const { return mName; }
     const std::string& GetType() const { return mType; }
     static bool Load2D(unsigned int& texture, const std::string& path, unsigned int internalFormat = GL_RGBA8);
+    static bool LoadEmbedded(unsigned int& texture, const aiTexture& embedded);
     static bool Load3D(unsigned int& texture, unsigned int size, const std::string& pathTemplate);
     unsigned int LoadHDR(const std::string& path);
     void Bind(unsigned int slot = 0);
 private:
-    unsigned int mId;
+    unsigned int mId = 0;
     int width = 128, height = 128;
     std::string mType;
     aiString mName;

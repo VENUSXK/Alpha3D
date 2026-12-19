@@ -1,7 +1,5 @@
 #pragma once
-#include <array>
 #include <memory>
-#include <glm/glm.hpp>
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
 
@@ -22,9 +20,6 @@ public:
     Shader terrainShader = Shader("shaders/terrain/terrain.vert", "shaders/terrain/terrain.frag");
 
 private:
-    bool useAerialPerspective = true;
-    void BindTextures() const;
     std::unique_ptr<Model> terrainModel;
     GameObject* terrainObject = nullptr;
-    unsigned int terrainColorTexture = 0;
 };
