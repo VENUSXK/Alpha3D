@@ -1,4 +1,5 @@
 #version 330 core
+#include "common/cloud_shadow.glsl"
 
 uniform int sliceId;
 uniform int aerialPerspectiveSliceCount;
@@ -22,6 +23,11 @@ uniform bool useSkyViewLUT;
 uniform vec3 lightDirection;
 uniform vec3 lightColor;
 uniform float lightIntensity;
+
+uniform bool enableMoon;
+uniform vec3 moonDirection;
+uniform vec3 moonColor;
+uniform float moonIntensity;
 
 uniform float cameraHeight;
 uniform float planetRadius;
@@ -64,10 +70,14 @@ uniform int aerialPerspectiveSteps;
 float GetVolumeShadow(vec3 samplePosition) {
     if (!useVolumeShadow || (MODE != 0 && MODE != 3)) return 1.0;
     vec3 worldPosition = samplePosition - vec3(0.0, planetRadius + max(cameraPos.y, 1.0) - cameraPos.y, 0.0);
+    float shadow = 1.0;
     vec4 shadowPosition = shadowViewProjection * vec4(worldPosition, 1.0);
     vec3 shadowCoordinates = shadowPosition.xyz / shadowPosition.w * 0.5 + 0.5;
-    if (any(lessThan(shadowCoordinates, vec3(0.0))) || any(greaterThan(shadowCoordinates, vec3(1.0)))) return 1.0;
-    return texture(shadowMap, vec3(shadowCoordinates.xy, shadowCoordinates.z - 0.00002));
+    if (!any(lessThan(shadowCoordinates, vec3(0.0))) && !any(greaterThan(shadowCoordinates, vec3(1.0)))) {
+        shadow *= texture(shadowMap, vec3(shadowCoordinates.xy, shadowCoordinates.z - 0.00002));
+    }
+    shadow *= SampleCloudShadow(worldPosition);
+    return shadow;
 }
 
 vec3 GetViewDir() {
@@ -200,7 +210,7 @@ vec3 SampleTransmittanceLUT(float radius, float zenithCos) {
     return texture(transmittanceLUT, uv).rgb;
 }
 
-SingleScatteringResult integrateAtmosphereScattering(vec3 rayOrigin, vec3 rayDirection, float maxDistance, vec3 lightDirection) {
+SingleScatteringResult integrateAtmosphereScattering(vec3 rayOrigin, vec3 rayDirection, float maxDistance, vec3 sourceDir, vec3 sourceColor, float sourceIntensity) {
     SingleScatteringResult result;
     result.scatteredLight = vec3(0.0);
     result.transmittance = vec3(1.0);
@@ -242,7 +252,7 @@ SingleScatteringResult integrateAtmosphereScattering(vec3 rayOrigin, vec3 rayDir
     vec3 totalMie = vec3(0.0);
 
     float PI = 3.14159265359;
-    float mu = dot(rayDirection, lightDirection);
+    float mu = dot(rayDirection, sourceDir);
     float mu2 = mu * mu;
     float g2 = mieG * mieG;
 
@@ -263,9 +273,9 @@ SingleScatteringResult integrateAtmosphereScattering(vec3 rayOrigin, vec3 rayDir
         vec3 localDensity = AtmosphereDensity(max(radius - planetRadius, 0.0)) * stepSize;
         opticalDepth += localDensity;
 
-        float zenithCos = dot(samplePosition / radius, lightDirection);
+        float zenithCos = dot(samplePosition / radius, sourceDir);
         vec3 viewTransmittance = exp(-Extinction(opticalDepth));
-        vec2 groundHit = RaySphereIntersect(samplePosition, lightDirection, planetRadius);
+        vec2 groundHit = RaySphereIntersect(samplePosition, sourceDir, planetRadius);
         vec3 lightTransmittance = vec3(0.0);
         if (groundHit.y <= 0.0) {
             lightTransmittance = useTransmittanceLUT ? SampleTransmittanceLUT(radius, zenithCos) : transmittance(radius, zenithCos, lightSampleCount);
@@ -278,7 +288,7 @@ SingleScatteringResult integrateAtmosphereScattering(vec3 rayOrigin, vec3 rayDir
     }
 
     result.transmittance = exp(-Extinction(opticalDepth));
-    result.scatteredLight = (rayleighPhase * rayleighBeta * totalRayleigh + miePhase * mieBeta * totalMie) * lightColor * lightIntensity;
+    result.scatteredLight = (rayleighPhase * rayleighBeta * totalRayleigh + miePhase * mieBeta * totalMie) * sourceColor * sourceIntensity;
     return result;
 }
 
@@ -291,24 +301,56 @@ vec4 SingleScattering() {
     vec3 viewDirection = GetViewDir();
     vec3 atmosphereCamera = vec3(cameraPos.x, planetRadius + max(cameraPos.y, 1.0), cameraPos.z);
     vec3 sunDirection = normalize(lightDirection);
+    vec3 moonDir = normalize(moonDirection);
 
     vec2 planetHit = RaySphereIntersect(atmosphereCamera, viewDirection, planetRadius);
     float sceneDepth = 1e20;
     vec3 sceneColor = vec3(0.0);
 
+    bool hasSun = (lightIntensity > 0.0 && sunDirection.y > -0.18);
+    bool hasMoon = (enableMoon && moonIntensity > 0.0 && moonDir.y > -0.18);
+
     if (planetHit.y > 0.0) {
         sceneDepth = max(planetHit.x, 0.0);
         vec3 surfacePosition = atmosphereCamera + viewDirection * sceneDepth;
         vec3 normal = normalize(surfacePosition);
-        float diffuse = max(dot(normal, sunDirection), 0.0);
-        sceneColor = vec3(0.008, 0.012, 0.006) * (0.08 + 0.25 * diffuse);
-    }
-    else if (dot(viewDirection, sunDirection) > 0.9997) {
-        sceneColor = lightColor * 3.0;
+        float diffuse = max(dot(normal, sunDirection), 0.0) * (hasSun ? 1.0 : 0.0)
+                      + max(dot(normal, moonDir), 0.0) * (hasMoon ? 0.15 : 0.0);
+        sceneColor = vec3(0.008, 0.012, 0.006) * (0.04 + 0.25 * diffuse);
+    } else {
+        if (hasSun && dot(viewDirection, sunDirection) > 0.9997) {
+            sceneColor += lightColor * 3.0;
+        }
+        if (hasMoon) {
+            float moonCos = dot(viewDirection, moonDir);
+            float moonDisk = smoothstep(0.99945, 0.99962, moonCos);
+            if (moonDisk > 0.0) {
+                float limb = sqrt(clamp((moonCos - 0.99945) / (1.0 - 0.99945), 0.0, 1.0));
+                sceneColor += moonColor * (moonDisk * (0.75 + 0.25 * limb) * max(moonIntensity * 6.0, 2.0));
+            }
+        }
     }
 
-    SingleScatteringResult result = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, sunDirection);
-    vec3 color = result.scatteredLight + sceneColor * result.transmittance;
+    vec3 scatteredLight = vec3(0.0);
+    vec3 viewTransmittance = vec3(1.0);
+    bool hasTransmittance = false;
+
+    if (hasSun) {
+        SingleScatteringResult sunRes = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, sunDirection, lightColor, lightIntensity);
+        scatteredLight += sunRes.scatteredLight;
+        viewTransmittance = sunRes.transmittance;
+        hasTransmittance = true;
+    }
+    if (hasMoon) {
+        SingleScatteringResult moonRes = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, moonDir, moonColor, moonIntensity);
+        scatteredLight += moonRes.scatteredLight;
+        if (!hasTransmittance) {
+            viewTransmittance = moonRes.transmittance;
+            hasTransmittance = true;
+        }
+    }
+
+    vec3 color = scatteredLight + sceneColor * viewTransmittance;
     if (!outputLinear) color = ApplyToneMapping(color);
     return vec4(color, 1.0);
 }
@@ -330,7 +372,7 @@ vec4 computeSkyViewLUT() {
     if (planetHit.y > 0.0)
         sceneDepth = max(planetHit.x, 0.0);
 
-    SingleScatteringResult result = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, sunDirection);
+    SingleScatteringResult result = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, sunDirection, lightColor, lightIntensity);
     return vec4(result.scatteredLight, 1.0);
 }
 
@@ -346,6 +388,7 @@ vec4 computeAerialPerspectiveVolume() {
     vec3 viewDirection = GetViewDir();
     vec3 atmosphereCamera = vec3(cameraPos.x, planetRadius + max(cameraPos.y, 1.0), cameraPos.z);
     vec3 sunDirection = normalize(lightDirection);
+    vec3 moonDir = normalize(moonDirection);
 
     float slice = (float(sliceId) + 0.5) / float(aerialPerspectiveSliceCount);
     float maxDistance = max(aerialPerspectiveMaxDistance, 0.0) * slice * slice;
@@ -353,9 +396,30 @@ vec4 computeAerialPerspectiveVolume() {
     vec2 planetHit = RaySphereIntersect(atmosphereCamera, viewDirection, planetRadius);
     if (planetHit.y > 0.0) maxDistance = min(maxDistance, max(planetHit.x, 0.0));
 
-    SingleScatteringResult result = integrateAtmosphereScattering(atmosphereCamera, viewDirection, maxDistance, sunDirection);
-    float transmittance = dot(result.transmittance, vec3(1.0 / 3.0));
-    return vec4(result.scatteredLight, clamp(1.0 - transmittance, 0.0, 1.0));
+    bool hasSun = (lightIntensity > 0.0 && sunDirection.y > -0.18);
+    bool hasMoon = (enableMoon && moonIntensity > 0.0 && moonDir.y > -0.18);
+
+    vec3 scattered = vec3(0.0);
+    vec3 viewTransmittance = vec3(1.0);
+    bool hasTrans = false;
+
+    if (hasSun) {
+        SingleScatteringResult sunRes = integrateAtmosphereScattering(atmosphereCamera, viewDirection, maxDistance, sunDirection, lightColor, lightIntensity);
+        scattered += sunRes.scatteredLight;
+        viewTransmittance = sunRes.transmittance;
+        hasTrans = true;
+    }
+    if (hasMoon) {
+        SingleScatteringResult moonRes = integrateAtmosphereScattering(atmosphereCamera, viewDirection, maxDistance, moonDir, moonColor, moonIntensity);
+        scattered += moonRes.scatteredLight;
+        if (!hasTrans) {
+            viewTransmittance = moonRes.transmittance;
+            hasTrans = true;
+        }
+    }
+
+    float transmittanceAvg = dot(viewTransmittance, vec3(1.0 / 3.0));
+    return vec4(scattered, clamp(1.0 - transmittanceAvg, 0.0, 1.0));
 }
 
 void main() {

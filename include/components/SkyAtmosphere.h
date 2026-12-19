@@ -53,7 +53,6 @@ struct SkyAtmosphereParams {
     int aerialPerspectiveSize = 32;
     float aerialPerspectiveMaxDistance = 40000.0f;
     float objectAerialPerspectiveDistanceScale = 1.0f;
-    float cloudAerialPerspectiveDistanceScale = 1.0f;
 
     int aerialPerspectiveSteps = 32;
 };
@@ -80,6 +79,11 @@ public:
 
     unsigned int shadowTexture = 0;
     glm::mat4 shadowViewProjection = glm::mat4(1.0f);
+
+    unsigned int cloudShadowTexture = 0;
+    glm::mat4 cloudShadowViewProjections[2] = { glm::mat4(1.0f), glm::mat4(1.0f) };
+    float cloudShadowDepthRange = 1.0f;
+    float cloudShadowStrength = 0.0f;
 
 private:
     LUT* GetLUT(const std::string& name);

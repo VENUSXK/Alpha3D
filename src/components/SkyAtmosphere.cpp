@@ -35,6 +35,11 @@ void SetScatteringUniforms(const Shader& shader, const SkyAtmosphereParams& para
     shader.setVec3("lightColor", sunLight.baseColor);
     shader.setVec3("lightDirection", glm::normalize(sunLight.direction));
 
+    shader.setBool("enableMoon", sunLight.enableMoon);
+    shader.setFloat("moonIntensity", sunLight.moonIntensity);
+    shader.setVec3("moonColor", sunLight.moonBaseColor);
+    shader.setVec3("moonDirection", glm::normalize(sunLight.moonDirection));
+
     shader.setFloat("cameraHeight", parameters.cameraHeight);
     shader.setFloat("mieG", parameters.mieG);
 
@@ -106,11 +111,21 @@ void SkyAtmosphere::RenderAerialPerspectiveVolume(Camera& camera, const SunLight
     shader_sky_atmosphere.setInt("aerialPerspectiveSteps", parameters.aerialPerspectiveSteps);
     if (const LUT* lut = GetLUT("transmittance_lut.png")) lut->Bind(0);
 
-    shader_sky_atmosphere.setBool("useVolumeShadow", shadowTexture != 0);
+    const bool hasCloudShadow = cloudShadowTexture != 0 && cloudShadowStrength > 0.0f;
+    shader_sky_atmosphere.setBool("useVolumeShadow", shadowTexture != 0 || hasCloudShadow);
     shader_sky_atmosphere.setMat4("shadowViewProjection", shadowViewProjection);
     shader_sky_atmosphere.setInt("shadowMap", 2);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, shadowTexture);
+
+    shader_sky_atmosphere.setBool("useCloudShadow", hasCloudShadow);
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
+    shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
+    shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudShadowStrength);
+    shader_sky_atmosphere.setInt("cloudShadowMap", 3);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, cloudShadowTexture);
     glActiveTexture(GL_TEXTURE0);
 
     for (int slice = 0; slice < allocatedAerialPerspectiveSize; ++slice) {
@@ -180,11 +195,21 @@ void SkyAtmosphere::Render(Camera& camera, RenderProfiler& profiler, const SunLi
     if (const LUT* skyViewLUT = GetLUT("sky_view_lut.png")) skyViewLUT->Bind(1);
     glActiveTexture(GL_TEXTURE0);
 
-    shader_sky_atmosphere.setBool("useVolumeShadow", shadowTexture != 0 && useSceneShadow);
+    const bool hasCloudShadow = useSceneShadow && cloudShadowTexture != 0 && cloudShadowStrength > 0.0f;
+    shader_sky_atmosphere.setBool("useVolumeShadow", (shadowTexture != 0 || hasCloudShadow) && useSceneShadow);
     shader_sky_atmosphere.setMat4("shadowViewProjection", shadowViewProjection);
     shader_sky_atmosphere.setInt("shadowMap", 2);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D, shadowTexture);
+
+    shader_sky_atmosphere.setBool("useCloudShadow", hasCloudShadow);
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
+    shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
+    shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudShadowStrength);
+    shader_sky_atmosphere.setInt("cloudShadowMap", 3);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, cloudShadowTexture);
     glActiveTexture(GL_TEXTURE0);
 
     RenderFullscreenTriangle();
