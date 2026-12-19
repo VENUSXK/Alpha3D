@@ -16,7 +16,6 @@
 #include "core/Config.h"
 #include "imgui.h"
 #include <shobjidl.h>
-#include "stb_image.h"
 
 void Window::SetResizeCallback(std::function<void(int, int)> callback) {
     ResizeCallback = callback;
@@ -157,19 +156,6 @@ void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY,
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     #endif
-
-    GLFWimage images[1];
-
-    int icon_width, icon_height, channels;
-    unsigned char* data = stbi_load("assets/icon.png", &icon_width, &icon_height, &channels, 4);
-
-    images[0].width = icon_width;
-    images[0].height = icon_height;
-    images[0].pixels = data;
-
-    glfwSetWindowIcon(glfw_window, 1, images);
-
-    stbi_image_free(data);
 
     glfwSetWindowUserPointer(glfw_window, this);
 

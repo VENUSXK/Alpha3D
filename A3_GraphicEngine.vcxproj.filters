@@ -64,12 +64,21 @@
     <Filter Include="Shader\Volumetric_Cloud">
       <UniqueIdentifier>{ebb39615-9ecf-42f9-92ab-c5aa0291b98e}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Shader\Terrain">
+      <UniqueIdentifier>{f5a1e16e-ae6c-4077-b10b-a313200c29bb}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shader\Shadow">
+      <UniqueIdentifier>{c8f57b33-5510-4bdb-abfa-48701d9e075f}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\renderer\Camera.cpp">
       <Filter>Source\Core</Filter>
     </ClCompile>
     <ClCompile Include="src\renderer\Capture.cpp">
+      <Filter>Source\Renderer</Filter>
+    </ClCompile>
+    <ClCompile Include="src\renderer\GTAO.cpp">
       <Filter>Source\Renderer</Filter>
     </ClCompile>
     <ClCompile Include="src\core\Config.cpp">
@@ -137,32 +146,41 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <None Include="shaders\test.vert">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\test.frag">
-      <Filter>Shader</Filter>
-    </None>
     <None Include="config\engine.toml">
       <Filter>Config</Filter>
     </None>
-    <None Include="shaders\light.vert">
+    <None Include="shaders\common\aerial_perspective.glsl">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\phong.frag">
+    <None Include="shaders\common\cloud_shadow.glsl">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\phong.vert">
+    <None Include="shaders\common\gtao.glsl">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\pbr.vert">
+    <None Include="shaders\common\pbr_brdf.glsl">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\pbr.frag">
+    <None Include="shaders\common\point_light.glsl">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\light.frag">
-      <Filter>Resource</Filter>
+    <None Include="shaders\common\shadow.glsl">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\common\sky_ibl.glsl">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\gtao\depth_prepass.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\gtao\depth_prepass.vert">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\gtao\gtao.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\gtao\gtao_blur.frag">
+      <Filter>Shader</Filter>
     </None>
     <None Include="shaders\pbr\brdf_integrate.frag">
       <Filter>Shader\PBR_IBL</Filter>
@@ -218,13 +236,25 @@
     <None Include="shaders\volumetric_cloud\volumetric_cloud.frag">
       <Filter>Shader\Volumetric_Cloud</Filter>
     </None>
+    <None Include="shaders\volumetric_cloud\cloud_god_rays.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_god_rays_composite.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_shadow.frag">
+      <Filter>Shader</Filter>
+    </None>
     <None Include="shaders\volumetric_cloud\cube.vert">
       <Filter>Shader\Volumetric_Cloud</Filter>
     </None>
-    <None Include="shaders\terrain\terrain.frag">
+    <None Include="shaders\terrain\terrain.vert">
       <Filter>Shader</Filter>
     </None>
-    <None Include="shaders\terrain\terrain.vert">
+    <None Include="shaders\post_process\bloom_downsample.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\post_process\bloom_upsample.frag">
       <Filter>Shader</Filter>
     </None>
     <None Include="shaders\post_process\full_screen.vert">
@@ -232,6 +262,18 @@
     </None>
     <None Include="shaders\post_process\post_process.frag">
       <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\post_process\taa.frag">
+      <Filter>Shader</Filter>
+    </None>
+    <None Include="shaders\terrain\terrain.frag">
+      <Filter>Shader\Terrain</Filter>
+    </None>
+    <None Include="shaders\shadow\shadow.frag">
+      <Filter>Shader\Shadow</Filter>
+    </None>
+    <None Include="shaders\shadow\shadow.vert">
+      <Filter>Shader\Shadow</Filter>
     </None>
   </ItemGroup>
   <ItemGroup>
@@ -245,6 +287,9 @@
       <Filter>Headers\Core</Filter>
     </ClInclude>
     <ClInclude Include="include\renderer\Capture.h">
+      <Filter>Headers\Renderer</Filter>
+    </ClInclude>
+    <ClInclude Include="include\renderer\GTAO.h">
       <Filter>Headers\Renderer</Filter>
     </ClInclude>
     <ClInclude Include="include\core\Editor.h">

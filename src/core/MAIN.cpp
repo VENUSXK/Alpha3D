@@ -60,7 +60,7 @@ int main()
         scene.Load(window);
     }
 
-    Camera camera(config.renderer.fov, window, glm::vec3(-0.0f, 10.0f, -0.0f), glm::vec3(0.0f, 0.0f, -1.0f), 0.0f);
+    Camera camera(config.renderer.fov, window, glm::vec3(10.0f, 7.0f, 13.0f), glm::vec3(-11.7f, -5.3f, -14.5f), 0.0f);
     window.SetCamera(&camera);
     Viewport hdrViewport;
     hdrViewport.Init(static_cast<float>(config.window.width), static_cast<float>(config.window.height));
@@ -79,15 +79,34 @@ int main()
         if (framebufferWidth > 0 && framebufferHeight > 0) {
             A3_PROFILE_PASS(profiler, "Scene");
             camera.SetProjection(camera.GetFov(), static_cast<float>(framebufferWidth) / static_cast<float>(framebufferHeight));
+            const glm::mat4 unjitteredProjection = camera.GetProjection();
+            if (postProcess.enableTAA) {
+                glm::mat4 jitteredProjection = unjitteredProjection;
+                const glm::vec2 jitterNDC = postProcess.GetTAAJitterNDC(framebufferWidth, framebufferHeight);
+                jitteredProjection[2][0] += jitterNDC.x;
+                jitteredProjection[2][1] += jitterNDC.y;
+                camera.SetProjection(jitteredProjection);
+            }
             hdrViewport.Resize(static_cast<float>(framebufferWidth), static_cast<float>(framebufferHeight));
             hdrViewport.BeginRender();
-            scene.Render(camera, profiler);
+            scene.Render(camera, profiler, hdrViewport.GetDepthTexture());
             hdrViewport.EndRender();
+            camera.SetProjection(unjitteredProjection);
+
+            const unsigned int resolvedHdrTexture = postProcess.ResolveTAA(
+                hdrViewport.GetColorTexture(),
+                hdrViewport.GetDepthTexture(),
+                unjitteredProjection,
+                camera.GetView(),
+                camera.GetPosition(),
+                framebufferWidth,
+                framebufferHeight
+            );
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, framebufferWidth, framebufferHeight);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            postProcess.Render(hdrViewport.GetColorTexture());
+            postProcess.Render(resolvedHdrTexture);
             if (capture.HasPendingRequest()) capture.CaptureFrame(scene, camera, postProcess, profiler, framebufferWidth, framebufferHeight);
         }
 
@@ -100,7 +119,7 @@ int main()
                 editor.BeginCamera(camera);
                 editor.BeginPostProcess(postProcess);
                 editor.BeginCapture(capture);
-                scene.RenderEditor(editor, camera);
+                scene.RenderEditor(editor);
                 if (editor.HasPerformanceAffectingEdit()) profiler.ResetFrameHistory();
             }
             ImGui::End();

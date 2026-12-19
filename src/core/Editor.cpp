@@ -16,8 +16,9 @@
 #include "core/Log.h"
 #include "core/Window.h"
 
-#include "renderer/IBL.h"
+#include "renderer/GTAO.h"
 #include "renderer/Camera.h"
+#include "components/PointLight.h"
 #include "components/SunLight.h"
 #include "utils/RenderProfiler.h"
 
@@ -29,214 +30,11 @@
 
 #include "utils/Transform.h"
 
-#include "renderer/IBL.h"
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "components/Terrain.h"
 #include "renderer/Capture.h"
 #include "renderer/PostProcess.h"
-
-void Editor::ShowMaterialPreview() {
-    const auto& preview = materialPreview;
-    if (!preview.texture) return;
-    const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
-    const ImVec2 viewMin = mainViewport->Pos;
-    const ImVec2 viewMax(viewMin.x + mainViewport->Size.x, viewMin.y + mainViewport->Size.y);
-    const float availableWidth = mainViewport->Size.x;
-    const float availableHeight = mainViewport->Size.y;
-    if (availableWidth <= 0.0f || availableHeight <= 0.0f) return;
-    const float scale = std::min(1.0f, std::min(availableWidth / float(preview.width), availableHeight / float(preview.height)));
-    const ImVec2 size(float(preview.width) * scale, float(preview.height) * scale);
-    const ImVec2 topLeft(viewMax.x - size.x, viewMax.y - size.y);
-    ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)preview.texture, topLeft, viewMax, ImVec2(0, 1), ImVec2(1, 0));
-}
-void Editor::InitMaterialPreview()
-{
-	auto& preview = materialPreview;
-
-	if (preview.FBO || preview.width <= 0 || preview.height <= 0) return;
-
-	GLint previousDrawFBO = 0;
-	GLint previousReadFBO = 0;
-	GLint previousTexture = 0;
-	GLint previousRenderbuffer = 0;
-
-	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFBO);
-	glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-	glGetIntegerv(GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
-
-	glGenFramebuffers(1, &preview.FBO);
-	glGenTextures(1, &preview.texture);
-	glGenRenderbuffers(1, &preview.RBO);
-
-	glBindTexture(GL_TEXTURE_2D, preview.texture);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, preview.width, preview.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-	glBindRenderbuffer(GL_RENDERBUFFER, preview.RBO);
-	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, preview.width, preview.height);
-
-	glBindFramebuffer(GL_FRAMEBUFFER, preview.FBO);
-	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, preview.texture, 0);
-	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, preview.RBO);
-	glDrawBuffer(GL_COLOR_ATTACHMENT0);
-	glReadBuffer(GL_COLOR_ATTACHMENT0);
-
-	const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFBO);
-	glBindTexture(GL_TEXTURE_2D, previousTexture);
-	glBindRenderbuffer(GL_RENDERBUFFER, previousRenderbuffer);
-
-	if (!complete)
-	{
-		LOG_ERROR("Material preview framebuffer incomplete");
-
-		glDeleteFramebuffers(1, &preview.FBO);
-		glDeleteTextures(1, &preview.texture);
-		glDeleteRenderbuffers(1, &preview.RBO);
-
-		preview.FBO = preview.texture = preview.RBO = 0;
-	}
-}
-
-void Editor::RenderMaterialPreview(const IBL& ibl, Camera& camera)
-{
-	auto& preview = materialPreview;
-
-	if (!ibl.irradianceMap || !ibl.prefilterMap || !ibl.brdfLUTTexture) return;
-
-	if (!preview.FBO) InitMaterialPreview();
-	if (!preview.FBO || preview.width <= 0 || preview.height <= 0) return;
-
-	GLint previousDrawFBO = 0;
-	GLint previousReadFBO = 0;
-	GLint previousViewport[4];
-	GLint previousDepthFunc = 0;
-	GLint previousProgram = 0;
-	GLint previousVAO = 0;
-	GLint previousActiveTexture = 0;
-	GLint previousRenderbuffer = 0;
-	GLint previousCubeTextures[3];
-	GLint previous2DTextures[3];
-
-	GLfloat previousClearColor[4];
-	GLdouble previousClearDepth = 1.0;
-	GLboolean previousDepthMask = GL_TRUE;
-	GLboolean previousColorMask[4];
-
-	const GLboolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
-	const GLboolean previousBlend = glIsEnabled(GL_BLEND);
-	const GLboolean previousCull = glIsEnabled(GL_CULL_FACE);
-	const GLboolean previousScissor = glIsEnabled(GL_SCISSOR_TEST);
-	const GLboolean previousSRGB = glIsEnabled(GL_FRAMEBUFFER_SRGB);
-
-	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFBO);
-	glGetIntegerv(GL_VIEWPORT, previousViewport);
-	glGetIntegerv(GL_DEPTH_FUNC, &previousDepthFunc);
-	glGetIntegerv(GL_CURRENT_PROGRAM, &previousProgram);
-	glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &previousVAO);
-	glGetIntegerv(GL_ACTIVE_TEXTURE, &previousActiveTexture);
-	glGetIntegerv(GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
-
-	glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
-	glGetDoublev(GL_DEPTH_CLEAR_VALUE, &previousClearDepth);
-	glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthMask);
-	glGetBooleanv(GL_COLOR_WRITEMASK, previousColorMask);
-
-	for (int i = 0; i < 3; ++i)
-	{
-		glActiveTexture(GL_TEXTURE0 + i);
-		glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &previousCubeTextures[i]);
-		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous2DTextures[i]);
-	}
-
-	glBindFramebuffer(GL_FRAMEBUFFER, preview.FBO);
-	glViewport(0, 0, preview.width, preview.height);
-
-	glEnable(GL_DEPTH_TEST);
-	glDepthFunc(GL_LESS);
-	glDepthMask(GL_TRUE);
-	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-
-	glDisable(GL_BLEND);
-	glDisable(GL_CULL_FACE);
-	glDisable(GL_SCISSOR_TEST);
-	glDisable(GL_FRAMEBUFFER_SRGB);
-
-	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-	const glm::vec3 cameraPosition(0.0f, 0.0f, 10.0f);
-	const glm::mat4 projection = glm::perspective(glm::radians(15.0f), float(preview.width) / float(preview.height), 0.1f, 20.0f);
-
-	ibl.Bind(preview.shader);
-	preview.shader.setBool("useSurfaceShadow", false);
-	preview.shader.setInt("surfaceShadowMap", 13);
-
-	preview.shader.setBool("useAerialPerspective", false);
-	preview.shader.setBool("outputLinear", false);
-	preview.shader.setInt("aerialPerspectiveVolume", 12);
-
-	const glm::mat4 view = glm::lookAt(cameraPosition, glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-	preview.shader.setMat4("view", view);
-	preview.shader.setMat4("projection", projection);
-	preview.shader.setVec3("viewPos", cameraPosition);
-	
-	const glm::vec3 direction = glm::normalize(camera.GetDirection());
-	const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), direction));
-	const glm::vec3 up = glm::normalize(glm::cross(direction, right));
-
-	preview.shader.setMat3("environmentRotation", glm::mat3(right, up, direction));
-
-	preview.shader.setVec3("baseColor", glm::vec3(0.5f));
-
-	preview.shader.setVec3("lightPos", glm::vec3(0.0f, 3.0f, 4.0f));
-	preview.shader.setVec3("light.intensity", glm::vec3(0.0f));
-	
-	const glm::mat4 model = glm::scale(glm::mat4(1.0f), glm::vec3(2.0f));
-
-	preview.shader.setMat4("model", model);
-	preview.shader.setMat3("normalMatrix", glm::transpose(glm::inverse(glm::mat3(model))));
-	preview.shader.setFloat("metallic", preview.metallic);
-	preview.shader.setFloat("roughness", preview.roughness);
-
-	preview.sphereModel.Draw(preview.shader);
-
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFBO);
-	glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-
-	glClearColor(previousClearColor[0], previousClearColor[1], previousClearColor[2], previousClearColor[3]);
-	glClearDepth(previousClearDepth);
-	glDepthFunc(previousDepthFunc);
-	glDepthMask(previousDepthMask);
-	glColorMask(previousColorMask[0], previousColorMask[1], previousColorMask[2], previousColorMask[3]);
-
-	if (!previousDepthTest) glDisable(GL_DEPTH_TEST);
-	if (previousBlend) glEnable(GL_BLEND);
-	if (previousCull) glEnable(GL_CULL_FACE);
-	if (previousScissor) glEnable(GL_SCISSOR_TEST);
-	if (previousSRGB) glEnable(GL_FRAMEBUFFER_SRGB);
-
-	for (int i = 0; i < 3; ++i)
-	{
-		glActiveTexture(GL_TEXTURE0 + i);
-		glBindTexture(GL_TEXTURE_CUBE_MAP, previousCubeTextures[i]);
-		glBindTexture(GL_TEXTURE_2D, previous2DTextures[i]);
-	}
-
-	glActiveTexture(previousActiveTexture);
-	glUseProgram(previousProgram);
-	glBindVertexArray(previousVAO);
-	glBindRenderbuffer(GL_RENDERBUFFER, previousRenderbuffer);
-}
 
 void Editor::Init(Window* window)
 {
@@ -327,21 +125,47 @@ void Editor::BeginCamera(Camera & camera) {
 	ImGui::PopID();
 }
 
-void Editor::BeginIBL(IBL& ibl) {
-	if (!ImGui::CollapsingHeader("IBL")) return;
-	ImGui::PushID("IBL");
-	if (ImGui::Button("Rebuild IBL")) ibl.MarkDirty();
-	ImGui::SeparatorText("Test Sphere Configuration");
-	ImGui::SliderFloat("Metallic", &materialPreview.metallic, 0.01f, 1.0f, "%.2f");
-	ImGui::SliderFloat("Roughness", &materialPreview.roughness, 0.01f, 1.0f, "%.2f");
+void Editor::BeginGTAO(GTAO& gtao) {
+	if (!ImGui::CollapsingHeader("GTAO & Contact Shadows")) return;
+	ImGui::PushID("GTAO");
+	ImGui::Checkbox("Enable GTAO", &gtao.enabled);
+	ImGui::BeginDisabled(!gtao.enabled);
+	ImGui::SliderFloat("Radius", &gtao.radius, 0.2f, 50.0f, "%.2f m");
+	ImGui::SliderFloat("Strength", &gtao.strength, 0.0f, 10.0f, "%.2f");
+	ImGui::Checkbox("Multi-Bounce", &gtao.multiBounce);
+	ImGui::Checkbox("Debug View (AO Only)", &gtao.debugView);
+	ImGui::EndDisabled();
+	ImGui::SeparatorText("Screen-Space Contact Shadows");
+	ImGui::Checkbox("Enable Contact Shadows", &gtao.enableContactShadows);
+	ImGui::BeginDisabled(!gtao.enableContactShadows);
+	ImGui::SliderFloat("Ray Length", &gtao.contactShadowLength, 0.05f, 10.0f, "%.2f m");
+	ImGui::SliderFloat("Thickness", &gtao.contactShadowThickness, 0.01f, 3.0f, "%.2f m");
+	ImGui::EndDisabled();
 	ImGui::PopID();
 }
 
 void Editor::BeginPostProcess(PostProcess& postProcess) {
 	if (!ImGui::CollapsingHeader("Post Process")) return;
 	ImGui::PushID("Post Process");
+	ImGui::Combo("Tone Mapping", &postProcess.toneMappingMode, "Reinhard\0ACES Filmic\0");
 	ImGui::SliderFloat("Exposure", &postProcess.exposure, -10.0f, 10.0f, "%.2f EV");
 	ImGui::SliderFloat("Gamma", &postProcess.gamma, 1.0f, 3.0f, "%.2f");
+	ImGui::SeparatorText("Temporal Anti-Aliasing (TAA)");
+	if (ImGui::Checkbox("Enable TAA", &postProcess.enableTAA)) {
+		postProcess.ResetTAAHistory();
+	}
+	ImGui::BeginDisabled(!postProcess.enableTAA);
+	ImGui::SliderFloat("TAA Blend", &postProcess.taaBlend, 0.005f, 1.0f, "%.3f");
+	ImGui::SliderFloat("TAA Variance Gamma", &postProcess.taaVarianceGamma, 0.10f, 5.0f, "%.2f");
+	ImGui::EndDisabled();
+	ImGui::SeparatorText("HDR Bloom");
+	ImGui::Checkbox("Enable Bloom", &postProcess.enableBloom);
+	ImGui::BeginDisabled(!postProcess.enableBloom);
+	ImGui::SliderFloat("Bloom Threshold", &postProcess.bloomThreshold, 0.0f, 10.0f, "%.2f");
+	ImGui::SliderFloat("Bloom Soft Knee", &postProcess.bloomSoftKnee, 0.0f, 1.0f, "%.2f");
+	ImGui::SliderFloat("Bloom Intensity", &postProcess.bloomIntensity, 0.0f, 1.0f, "%.3f");
+	ImGui::SliderFloat("Bloom Filter Radius", &postProcess.bloomFilterRadius, 0.001f, 0.025f, "%.4f");
+	ImGui::EndDisabled();
 	ImGui::PopID();
 }
 
@@ -429,7 +253,6 @@ void Editor::BeginDetails(GameObject& game_object) {
 
 
 void Editor::EndFrame() {
-	ShowMaterialPreview();
 	ImGui::Render();
 	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 }
@@ -564,22 +387,57 @@ bool Editor::WantCaptureKeyboard() const
 bool Editor::BeginSunLight(SunLight& sunLight) {
 	bool parametersChanged = false;
 	bool directionChanged = false;
-	if (!ImGui::CollapsingHeader("Sun Light")) return false;
+	if (!ImGui::CollapsingHeader("Sun & Moon Light")) return false;
 	ImGui::PushID("Sun Light");
+	ImGui::SeparatorText("Sun");
 	directionChanged |= ImGui::DragFloat("Longitude", &sunLight.longitude, 0.5f, -180.0f, 180.0f, "%.1f deg");
 	directionChanged |= ImGui::DragFloat("Latitude", &sunLight.latitude, 0.5f, -90.0f, 90.0f, "%.1f deg");
 	sunLight.latitude = glm::clamp(sunLight.latitude, -90.0f, 90.0f);
-	if (directionChanged) {
-		sunLight.UpdateDirection();
-		parametersChanged = true;
-	}
 	if (ImGui::ColorEdit3("Base Color", &sunLight.baseColor.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR)) {
 		sunLight.MarkColorDirty();
 		parametersChanged = true;
 	}
 	parametersChanged |= ImGui::SliderFloat("Intensity", &sunLight.intensity, 0.0f, 100.0f, "%.1f");
+
+	ImGui::SeparatorText("Moon");
+	parametersChanged |= ImGui::SliderFloat("Moon Intensity", &sunLight.moonIntensity, 0.0f, 5.0f, "%.2f");
+
+	if (directionChanged) {
+		sunLight.UpdateDirection();
+		parametersChanged = true;
+	}
+
+	ImGui::SeparatorText("Shadows (CSM + PCSS)");
+	ImGui::Checkbox("Use PCSS", &sunLight.usePCSS);
+	ImGui::SliderFloat("Shadow Softness", &sunLight.shadowLightSize, 0.005f, 0.15f, "%.3f");
 	ImGui::PopID();
 	return parametersChanged;
+}
+
+void Editor::BeginPointLights(std::vector<PointLight>& pointLights, int& penumbraLight) {
+	if (pointLights.empty()) return;
+	if (!ImGui::CollapsingHeader("Flood Lights (LTC + Barn Doors)")) return;
+	ImGui::PushID("Point Lights");
+	ImGui::RadioButton("Normal lighting", &penumbraLight, -1);
+	ImGui::TextDisabled("Penumbra in meters: red = width, green = height (1.0 = 5 m)");
+	for (size_t i = 0; i < pointLights.size(); ++i) {
+		PointLight& light = pointLights[i];
+		ImGui::PushID(static_cast<int>(i));
+		ImGui::SeparatorText(light.name.c_str());
+		ImGui::RadioButton("Show PCSS penumbra", &penumbraLight, static_cast<int>(i));
+		ImGui::Checkbox("Enabled", &light.enabled);
+		ImGui::DragFloat("Width", &light.width, 0.1f, 0.2f, 30.0f, "%.2f m");
+		ImGui::DragFloat("Height", &light.height, 0.1f, 0.2f, 30.0f, "%.2f m");
+		ImGui::SliderFloat("Barn Angle X", &light.barnAngleX, 5.0f, 85.0f, "%.1f deg");
+		ImGui::SliderFloat("Barn Angle Y", &light.barnAngleY, 5.0f, 85.0f, "%.1f deg");
+		ImGui::SliderFloat("Barn Softness", &light.barnSoftness, 0.02f, 0.9f, "%.2f");
+		ImGui::ColorEdit3("Color", &light.color.x, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+		ImGui::DragFloat("Intensity", &light.intensity, 2.0f, 0.0f, 2000.0f, "%.1f");
+		ImGui::DragFloat("Range", &light.range, 5.0f, 1.0f, 2000.0f, "%.0f m");
+		ImGui::SliderFloat("Beam Strength", &light.beamStrength, 0.0f, 5.0f, "%.2fx");
+		ImGui::PopID();
+	}
+	ImGui::PopID();
 }
 
 bool Editor::BeginSkyAtmosphere(SkyAtmosphere& sky) {
@@ -614,7 +472,6 @@ bool Editor::BeginSkyAtmosphere(SkyAtmosphere& sky) {
 	parametersChanged |= ImGui::SliderFloat("Mie G", &p.mieG, 0.0f, 0.95f, "%.2f");
 	parametersChanged |= ImGui::DragFloat("Max Distance", &p.aerialPerspectiveMaxDistance, 100.0f, 1000.0f, 100000.0f, "%.0f m");
 	ImGui::SliderFloat("Object Distance Scale", &p.objectAerialPerspectiveDistanceScale, 0.1f, 10.0f, "%.2fx");
-	ImGui::SliderFloat("Cloud Distance Scale", &p.cloudAerialPerspectiveDistanceScale, 0.1f, 10.0f, "%.2fx");
 	if (parametersChanged) sky.MarkParametersDirty();
 	ImGui::PopID();
 	return parametersChanged;
@@ -661,22 +518,45 @@ bool Editor::BeginVolumetricCloud(VolumetricCloud& cloud) {
 	ImGui::SeparatorText("Wind Animation");
 	parametersChanged |= ImGui::DragFloat3("Wind Direction", &p.windDirection.x, 0.01f, -1.0f, 1.0f, "%.2f");
 	parametersChanged |= ImGui::DragFloat("Wind Speed", &p.windSpeed, 1.0f, 0.0f, 500.0f, "%.1f m/s");
-	parametersChanged |= ImGui::DragFloat("Noise Speed", &p.noiseSpeed, 1.0f, p.windSpeed + 0.1f, 1000.0f, "%.1f m/s");
+	parametersChanged |= ImGui::DragFloat("Noise Speed", &p.noiseSpeed, 1.0f, 0.0f, 1000.0f, "%.1f m/s");
 	parametersChanged |= ImGui::DragFloat("Cloud Top Offset", &p.cloudTopOffset, 10.0f, -10000.0f, 10000.0f, "%.0f m");
 	ImGui::SeparatorText("Lighting");
 	parametersChanged |= ImGui::SliderFloat("Sun Light Multiplier", &p.sunLightMultiplier, 0.0f, 10.0f, "%.2fx");
-	parametersChanged |= ImGui::SliderFloat("Ambient Light Intensity", &p.ambientLightIntensity, 0.0f, 2.0f, "%.2f");
+	parametersChanged |= ImGui::Checkbox("Cast Cloud Shadow", &p.castCloudShadow);
+	parametersChanged |= ImGui::SliderFloat("Cloud Shadow Strength", &p.cloudShadowStrength, 0.0f, 1.0f, "%.2f");
+	parametersChanged |= ImGui::SliderFloat("Ground Shadow Scale", &p.cloudGroundShadowScale, 0.0f, 2.0f, "%.3f");
+	parametersChanged |= ImGui::SliderFloat("Ground Shadow Threshold", &p.cloudGroundShadowThreshold, 0.0f, 0.8f, "%.3f");
+	parametersChanged |= ImGui::SliderFloat("Ground Shadow Min Light", &p.cloudGroundShadowMin, 0.0f, 1.0f, "%.2f");
+	ImGui::SeparatorText("Volumetric God Rays");
+	parametersChanged |= ImGui::Checkbox("Enable God Rays", &p.enableGodRays);
+	float densityScaled = p.godRayDensity * 10000.0f;
+	if (ImGui::SliderFloat("God Ray Density", &densityScaled, 0.0f, 10.0f, "%.2f")) {
+		p.godRayDensity = densityScaled * 0.0001f;
+		parametersChanged = true;
+	}
+	parametersChanged |= ImGui::SliderFloat("God Ray Anisotropy (g)", &p.godRayAnisotropy, 0.0f, 0.95f, "%.2f");
+	parametersChanged |= ImGui::DragFloat("God Ray Max Distance", &p.godRayMaxDistance, 200.0f, 500.0f, 40000.0f, "%.0f m");
+	parametersChanged |= ImGui::DragFloat("God Ray Height Falloff", &p.godRayHeightFalloff, 50.0f, 100.0f, 5000.0f, "%.0f m");
 	ImGui::SeparatorText("Ray Marching");
 	parametersChanged |= ImGui::SliderInt("Primary Steps", &p.primarySteps, 8, 256);
-	parametersChanged |= ImGui::SliderInt("Light Steps", &p.lightSteps, 1, 128);
+	parametersChanged |= ImGui::SliderInt("Light Steps", &p.lightSteps, 1, 6);
 	parametersChanged |= ImGui::SliderFloat("Ray Jitter", &p.rayJitterStrength, 0.0f, 1.0f, "%.2f");
 	parametersChanged |= ImGui::SliderFloat("Transmittance Cutoff", &p.transmittanceCutoff, 0.0001f, 0.1f, "%.4f", ImGuiSliderFlags_Logarithmic);
 	ImGui::SeparatorText("Nubis Lighting");
 	parametersChanged |= ImGui::SliderFloat("Phase G", &p.phaseG, -0.95f, 0.95f, "%.2f");
 	parametersChanged |= ImGui::SliderFloat("Silver Intensity", &p.silverIntensity, 0.0f, 5.0f, "%.2f");
 	parametersChanged |= ImGui::SliderFloat("Silver Spread", &p.silverSpread, 0.0f, 0.99f, "%.2f");
+	ImGui::SeparatorText("Multiple Scattering");
+	parametersChanged |= ImGui::SliderInt("Octaves (N)", &p.multiScatterOctaves, 1, 4);
+	parametersChanged |= ImGui::SliderFloat("Extinction (b)", &p.multiScatterExtinction, 0.05f, 1.0f, "%.2f");
+	parametersChanged |= ImGui::SliderFloat("Attenuation (a <= b)", &p.multiScatterAttenuation, 0.0f, p.multiScatterExtinction, "%.2f");
+	p.multiScatterAttenuation = glm::min(p.multiScatterAttenuation, p.multiScatterExtinction);
+	parametersChanged |= ImGui::SliderFloat("Eccentricity (c)", &p.multiScatterEccentricity, 0.0f, 1.0f, "%.2f");
 	parametersChanged |= ImGui::SliderFloat("Top Density Exponent", &p.heightExponentTop, 0.1f, 3.0f, "%.2f");
-	parametersChanged |= ImGui::SliderFloat("Lighting Density LOD Scale", &p.lightingDensityLodScale, 1.0f, 16.0f, "%.1fx");
+	parametersChanged |= ImGui::Checkbox("Use Vertical Probability", &p.useVerticalProbability);
+	parametersChanged |= ImGui::SliderFloat("Lighting Density LOD Scale", &p.lightingDensityLodScale, 0.5f, 2.0f, "%.1fx");
+	ImGui::SeparatorText("Aerial Perspective");
+	parametersChanged |= ImGui::SliderFloat("Distance Scale", &p.aerialPerspectiveDistanceScale, 0.1f, 10.0f, "%.2fx");
 	ImGui::SeparatorText("Cloud Volume");
 	glm::vec3 scale = p.cloudMapVolumeScale;
 	glm::vec3 translation = p.cloudMapVolumeTranslation;

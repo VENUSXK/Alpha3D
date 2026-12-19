@@ -74,7 +74,7 @@ bool Capture::CaptureFrame(Scene& scene, Camera& camera, PostProcess& postProces
         glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]); return false;
     }
     camera.SetProjection(camera.GetFov(), float(width) / float(height));
-    hdrViewport.BeginRender(); scene.Render(camera, profiler); hdrViewport.EndRender();
+    hdrViewport.BeginRender(); scene.Render(camera, profiler, hdrViewport.GetDepthTexture()); hdrViewport.EndRender();
     glBindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer); glViewport(0, 0, width, height);
     postProcess.Render(hdrViewport.GetColorTexture());
     glBindFramebuffer(GL_READ_FRAMEBUFFER, outputFramebuffer);

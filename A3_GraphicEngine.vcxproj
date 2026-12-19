@@ -29,6 +29,7 @@
     <ClCompile Include="src\core\Window.cpp" />
     <ClCompile Include="src\renderer\Camera.cpp" />
     <ClCompile Include="src\renderer\Capture.cpp" />
+    <ClCompile Include="src\renderer\GTAO.cpp" />
     <ClCompile Include="src\renderer\IBL.cpp" />
     <ClCompile Include="src\renderer\LUT.cpp" />
     <ClCompile Include="src\renderer\Mesh.cpp" />
@@ -44,12 +45,18 @@
     <ClCompile Include="src\utils\RenderProfiler.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="..\..\..\Downloads\icon.svg" />
     <None Include="config\engine.toml" />
-    <None Include="shaders\light.frag" />
-    <None Include="shaders\light.vert" />
-    <None Include="shaders\pbr.frag" />
-    <None Include="shaders\pbr.vert" />
+    <None Include="shaders\common\aerial_perspective.glsl" />
+    <None Include="shaders\common\cloud_shadow.glsl" />
+    <None Include="shaders\common\gtao.glsl" />
+    <None Include="shaders\common\pbr_brdf.glsl" />
+    <None Include="shaders\common\point_light.glsl" />
+    <None Include="shaders\common\shadow.glsl" />
+    <None Include="shaders\common\sky_ibl.glsl" />
+    <None Include="shaders\gtao\depth_prepass.frag" />
+    <None Include="shaders\gtao\depth_prepass.vert" />
+    <None Include="shaders\gtao\gtao.frag" />
+    <None Include="shaders\gtao\gtao_blur.frag" />
     <None Include="shaders\pbr\brdf_integrate.frag" />
     <None Include="shaders\pbr\brdf_integrate.vert" />
     <None Include="shaders\pbr\equirect_to_cubemap.frag" />
@@ -64,18 +71,22 @@
     <None Include="shaders\pbr\prefilter_convolution.vert" />
     <None Include="shaders\pbr\skybox.frag" />
     <None Include="shaders\pbr\skybox.vert" />
+    <None Include="shaders\post_process\bloom_downsample.frag" />
+    <None Include="shaders\post_process\bloom_upsample.frag" />
     <None Include="shaders\post_process\full_screen.vert" />
     <None Include="shaders\post_process\post_process.frag" />
-    <None Include="shaders\phong.frag" />
-    <None Include="shaders\phong.vert" />
+    <None Include="shaders\post_process\taa.frag" />
+    <None Include="shaders\shadow\shadow.frag" />
+    <None Include="shaders\shadow\shadow.vert" />
     <None Include="shaders\sky_atmosphere\full_screen.vert" />
     <None Include="shaders\sky_atmosphere\sky_atmosphere.frag" />
     <None Include="shaders\terrain\terrain.frag" />
     <None Include="shaders\terrain\terrain.vert" />
+    <None Include="shaders\volumetric_cloud\cloud_god_rays.frag" />
+    <None Include="shaders\volumetric_cloud\cloud_god_rays_composite.frag" />
+    <None Include="shaders\volumetric_cloud\cloud_shadow.frag" />
     <None Include="shaders\volumetric_cloud\cube.vert" />
     <None Include="shaders\volumetric_cloud\volumetric_cloud.frag" />
-    <None Include="shaders\test.frag" />
-    <None Include="shaders\test.vert" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\components\Terrain.h" />
@@ -88,6 +99,7 @@
     <ClInclude Include="include\core\Window.h" />
     <ClInclude Include="include\renderer\Camera.h" />
     <ClInclude Include="include\renderer\Capture.h" />
+    <ClInclude Include="include\renderer\GTAO.h" />
     <ClInclude Include="include\renderer\IBL.h" />
     <ClInclude Include="include\renderer\LUT.h" />
     <ClInclude Include="include\renderer\Mesh.h" />
@@ -104,7 +116,6 @@
     <ClInclude Include="include\scene\Scene.h" />
   </ItemGroup>
   <ItemGroup>
-    <Image Include="assets\icon.jpg" />
     <Image Include="textures\diffuse.png" />
     <Image Include="textures\specular.png" />
     <Image Include="textures\wall.jpg" />
