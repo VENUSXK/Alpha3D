@@ -1,19 +1,38 @@
-textures
-build
-.vs
-x64
-Debug
-vcpkg_installed
-.obj
-.png
-.jpg
-models
-hdri
-record
-log
-generated
-.generated
-tmp
-assets/models
-captures
-.agent
+# Visual Studio / Build artifacts
+.vs/
+build/
+x64/
+Debug/
+Release/
+Alpha3D/
+vcpkg_installed/
+*.obj
+*.pdb
+*.ilk
+*.ipdb
+*.iobj
+*.tlog
+*.suo
+*.vcxproj.user
+
+# Editor / Runtime generated files
+imgui.ini
+generated/
+.generated/
+captures/
+record/
+log/
+tmp/
+
+# Large binary assets
+textures/
+models/
+hdri/
+assets/models/
+assets/textures/
+assets/hdri/
+
+# Local agent / tooling directories
+.agent/
+.agents/
+commit/
