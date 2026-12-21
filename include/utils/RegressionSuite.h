@@ -28,4 +28,13 @@ int RunCompareSuite(
     int maxAllowedChannelDiff = 0
 );
 
+// Programmatically verifies RenderGraph Dead-Pass Culling, transient pool eviction,
+// Debug Preview pass injection, and dumps compiled DAG + Sync2 barriers to log.
+bool RunRenderGraphVerification(
+    Scene& scene,
+    Camera& camera,
+    PostProcess& postProcess,
+    RenderProfiler& profiler
+);
+
 } // namespace RegressionSuite

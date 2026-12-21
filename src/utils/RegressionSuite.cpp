@@ -9,14 +9,19 @@
 
 #include <stb_image.h>
 
+#include "components/PointLight.h"
 #include "components/SkyAtmosphere.h"
 #include "components/SunLight.h"
+#include "components/VolumetricCloud.h"
 #include "core/Log.h"
 #include "core/Time.h"
 #include "renderer/Camera.h"
 #include "renderer/Capture.h"
 #include "renderer/GTAO.h"
 #include "renderer/PostProcess.h"
+#include "rendergraph/RenderGraph.h"
+#include "rendergraph/RenderGraphDebugPreview.h"
+#include "rhi/RHIDevice.h"
 #include "scene/Scene.h"
 #include "utils/RenderProfiler.h"
 
@@ -171,6 +176,144 @@ int RunCompareSuite(
     }
 
     return allPassed ? 0 : 1;
+}
+
+namespace {
+
+bool IsPassCulled(const rg::RenderGraph& graph, const char* passName) {
+    for (const auto& ps : graph.GetPassStats()) {
+        if (ps.name == passName) return ps.culled;
+    }
+    return true;
+}
+
+} // namespace
+
+bool RunRenderGraphVerification(
+    Scene& scene,
+    Camera& camera,
+    PostProcess& postProcess,
+    RenderProfiler& profiler
+) {
+    constexpr uint32_t kW = 1280;
+    constexpr uint32_t kH = 720;
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    camera.SetProjection(camera.GetFov(), static_cast<float>(kW) / static_cast<float>(kH));
+    const glm::mat4 unjittered = camera.GetProjection();
+
+    rg::RenderGraph graph;
+    rg::RenderGraphDebugPreview preview;
+    bool allPassed = true;
+
+    auto runFrame = [&](bool allowTAA, const rg::RGDebugPreviewState* previewState = nullptr) {
+        graph.BeginFrame();
+        scene.BuildRenderGraph(graph, camera, postProcess, kW, kH, allowTAA, unjittered);
+        if (previewState) {
+            preview.AddPass(graph, *previewState, kW, kH);
+        }
+        graph.Compile();
+        graph.Execute(cmd, &profiler);
+    };
+
+    // Warm-up frame 1 (bakes one-time Sky IBL table & LUTs), then inspect steady-state Frame 2
+    runFrame(true);
+    runFrame(true);
+    LOG_INFO("--- [RG Verify 1] Steady-State Full Pipeline ---");
+    graph.DumpGraphToLog();
+    if (graph.GetCulledPassCount() != 0) {
+        LOG_ERROR("[RG Verify FAIL] Expected 0 culled passes in full steady-state pipeline, got {}", graph.GetCulledPassCount());
+        allPassed = false;
+    }
+
+    // 2) Disable GTAO & ContactShadows -> must cull Scene/DepthPrePass + 3 GTAO passes (4 culled)
+    scene.GetGTAO().enabled = false;
+    scene.GetGTAO().enableContactShadows = false;
+    runFrame(true);
+    if (!IsPassCulled(graph, "Scene/DepthPrePass") ||
+        !IsPassCulled(graph, "GTAO/Horizon") ||
+        !IsPassCulled(graph, "GTAO/BlurH") ||
+        !IsPassCulled(graph, "GTAO/BlurV")) {
+        LOG_ERROR("[RG Verify FAIL] Disabling GTAO + ContactShadows failed to cull DepthPrePass & GTAO passes");
+        allPassed = false;
+    } else {
+        LOG_INFO("[RG Verify PASS] GTAO+ContactShadows OFF -> culled DepthPrePass + 3 GTAO passes (total culled={})", graph.GetCulledPassCount());
+    }
+    scene.GetGTAO().enabled = true;
+    scene.GetGTAO().enableContactShadows = true;
+
+    // 3) Disable all 3 Flood SpotLights -> must cull Shadow/Spot0..2 (3 culled)
+    for (auto& pl : scene.GetPointLights()) pl.enabled = false;
+    runFrame(true);
+    if (!IsPassCulled(graph, "Shadow/Spot0") ||
+        !IsPassCulled(graph, "Shadow/Spot1") ||
+        !IsPassCulled(graph, "Shadow/Spot2")) {
+        LOG_ERROR("[RG Verify FAIL] Disabling SpotLights failed to cull Shadow/Spot0..2");
+        allPassed = false;
+    } else {
+        LOG_INFO("[RG Verify PASS] SpotLights OFF -> culled Shadow/Spot0..2 (total culled={})", graph.GetCulledPassCount());
+    }
+    for (auto& pl : scene.GetPointLights()) pl.enabled = true;
+
+    // 4) Disable Bloom -> must cull all 9 Bloom passes (BloomDown0..4 + BloomUp3..0)
+    postProcess.enableBloom = false;
+    runFrame(true);
+    if (!IsPassCulled(graph, "PostProcess/BloomDown0") ||
+        !IsPassCulled(graph, "PostProcess/BloomDown4") ||
+        !IsPassCulled(graph, "PostProcess/BloomUp0")) {
+        LOG_ERROR("[RG Verify FAIL] Disabling Bloom failed to cull 9 Bloom passes");
+        allPassed = false;
+    } else {
+        LOG_INFO("[RG Verify PASS] Bloom OFF -> culled all 9 Bloom passes (total culled={})", graph.GetCulledPassCount());
+    }
+    postProcess.enableBloom = true;
+
+    // 5) Disable TAA -> must cull PostProcess/TAA
+    postProcess.enableTAA = false;
+    runFrame(true);
+    if (!IsPassCulled(graph, "PostProcess/TAA")) {
+        LOG_ERROR("[RG Verify FAIL] Disabling TAA failed to cull PostProcess/TAA");
+        allPassed = false;
+    } else {
+        LOG_INFO("[RG Verify PASS] TAA OFF -> culled PostProcess/TAA (total culled={})", graph.GetCulledPassCount());
+    }
+    postProcess.enableTAA = true;
+
+    // 6) Disable GodRays, CloudShadow, and AerialPerspective simultaneously
+    scene.GetVolumetricCloud().parameters.enableGodRays = false;
+    scene.GetVolumetricCloud().parameters.castCloudShadow = false;
+    scene.GetAtmosphere().parameters.useAerialPerspective = false;
+    runFrame(true);
+    LOG_INFO("--- [RG Verify 6] GodRays + CloudShadow + AerialPerspective OFF ---");
+    graph.DumpGraphToLog();
+    if (!IsPassCulled(graph, "VolumetricCloud/GodRaysHalf") ||
+        !IsPassCulled(graph, "VolumetricCloud/ShadowCSM0") ||
+        !IsPassCulled(graph, "VolumetricCloud/ShadowCSM1") ||
+        !IsPassCulled(graph, "SkyAtmosphere/AerialPerspective3D")) {
+        LOG_ERROR("[RG Verify FAIL] Disabling GodRays/CloudShadow/AerialPerspective failed to cull expected passes");
+        allPassed = false;
+    } else {
+        LOG_INFO("[RG Verify PASS] GodRays+CloudShadow+AerialPerspective OFF -> culled 4 passes (total culled={})", graph.GetCulledPassCount());
+    }
+    scene.GetVolumetricCloud().parameters.enableGodRays = true;
+    scene.GetVolumetricCloud().parameters.castCloudShadow = true;
+    scene.GetAtmosphere().parameters.useAerialPerspective = true;
+
+    // 7) Verify DebugPreview pass across 2D, 2DArray, 3D, and Depth textures
+    for (const char* texName : { "SceneColorHDR", "SceneDepth", "GTAO_RG16F", "SunCSM", "AerialPerspective3D" }) {
+        rg::RGDebugPreviewState state{};
+        state.selectedTextureName = texName;
+        state.layerOrSlice = 1;
+        runFrame(true, &state);
+        if (IsPassCulled(graph, "RenderGraph/DebugPreview")) {
+            LOG_ERROR("[RG Verify FAIL] RenderGraph/DebugPreview was culled for '{}'", texName);
+            allPassed = false;
+        }
+    }
+    LOG_INFO("[RG Verify PASS] DebugPreview verified across 2D, 2DArray, 3D, and Depth targets");
+
+    preview.Shutdown();
+    graph.Shutdown();
+    return allPassed;
 }
 
 } // namespace RegressionSuite

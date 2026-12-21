@@ -33,6 +33,7 @@ int main(int argc, char** argv)
     Log::Init();
 
     std::string captureSuiteDir;
+    bool verifyRenderGraph = false;
     bool dumpGraphFirstSteadyFrame = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -44,6 +45,9 @@ int main(int argc, char** argv)
         if (std::strcmp(argv[i], "--capture-suite") == 0 && i + 1 < argc) {
             captureSuiteDir = argv[++i];
         }
+        if (std::strcmp(argv[i], "--verify-rg") == 0) {
+            verifyRenderGraph = true;
+        }
         if (std::strcmp(argv[i], "--dump-rg") == 0) {
             dumpGraphFirstSteadyFrame = true;
         }
@@ -52,10 +56,10 @@ int main(int argc, char** argv)
     Config::Load("config/engine.toml");
     const auto& config = Config::Get();
 
-    const bool headlessSuite = !captureSuiteDir.empty();
+    const bool headlessMode = !captureSuiteDir.empty() || verifyRenderGraph;
     Window window;
     window.Init(config.window.width, config.window.height, config.window.monitorCenterX,
-        config.window.monitorCenterY, config.window.hasMonitorCenter, config.window.title, !headlessSuite);
+        config.window.monitorCenterY, config.window.hasMonitorCenter, config.window.title, !headlessMode);
     if (!window.GetGLFWWindow()) return -1;
 
     if (!rhi::InitDevice(rhi::BackendType::OpenGL, true)) {
@@ -89,9 +93,15 @@ int main(int argc, char** argv)
         rg::RenderGraphDebugPreview debugPreview;
         rg::RGDebugPreviewState debugPreviewState;
 
-        if (headlessSuite) {
+        if (headlessMode) {
             cmd.Begin();
-            const bool ok = RegressionSuite::RunCaptureSuite(captureSuiteDir, scene, camera, postProcess, profiler);
+            bool ok = true;
+            if (!captureSuiteDir.empty()) {
+                ok = RegressionSuite::RunCaptureSuite(captureSuiteDir, scene, camera, postProcess, profiler) && ok;
+            }
+            if (verifyRenderGraph) {
+                ok = RegressionSuite::RunRenderGraphVerification(scene, camera, postProcess, profiler) && ok;
+            }
             cmd.End();
             device.Submit(cmd);
 
