@@ -2,7 +2,12 @@
 
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
+#include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
+
+namespace rg {
+class RenderGraph;
+}
 
 class Scene;
 class Camera;
@@ -27,6 +32,17 @@ public:
 
     void Render(Scene& scene, Camera& camera, RenderProfiler& profiler);
     void RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler);
+    void EnsurePersistentResources();
+    void AddSkyAtmosphereTablePass(
+        rg::RenderGraph& graph,
+        SkyAtmosphere& atmosphere,
+        const SunLight& referenceSun,
+        Camera& camera,
+        rg::RGTextureHandle rgTransmittanceLUT,
+        rg::RGTextureHandle rgSkyViewLUT,
+        rg::RGTextureHandle& outSkyIrradianceArray,
+        rg::RGTextureHandle& outSkyPrefilterArray
+    );
     void Bind(Shader& shader, const SunLight& sunLight) const;
     void BindSkyIrradianceArray(unsigned int slot) const;
     static float LatitudeToSlice(float latitude);
@@ -48,6 +64,7 @@ private:
     void EnsureQuadBuffer();
     void DrawFullscreenQuad();
     void BakeBRDFLUT();
+    void BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera);
 
     bool dirty = true;
     bool skyTableDirty = true;

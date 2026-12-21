@@ -10,17 +10,22 @@
 #include "components/SunLight.h"
 #include "renderer/GTAO.h"
 #include "renderer/IBL.h"
+#include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
+
+namespace rg {
+class RenderGraph;
+}
 
 class Camera;
 class Editor;
 class GameObject;
 class Model;
+class PostProcess;
 class RenderProfiler;
 class SkyAtmosphere;
 class Shader;
 class Terrain;
-class Viewport;
 class VolumetricCloud;
 class Window;
 
@@ -31,7 +36,16 @@ public:
 
     void Load(Window& window);
     void RenderSkyLight(Camera& camera, RenderProfiler& profiler, bool outputLinear);
-    void Render(Camera& camera, RenderProfiler& profiler, Viewport& targetViewport);
+    void BuildRenderGraph(
+        rg::RenderGraph& graph,
+        Camera& camera,
+        PostProcess& postProcess,
+        uint32_t targetWidth,
+        uint32_t targetHeight,
+        bool allowTAA,
+        const glm::mat4& unjitteredProjection,
+        rg::RGTextureHandle explicitOutputTarget = {}
+    );
     void Unload();
     void RenderEditor(Editor& editor);
 
@@ -56,9 +70,6 @@ public:
     void Clear();
 
 private:
-    void RenderSky(Camera& camera, RenderProfiler& profiler, bool outputLinear, bool useSceneShadow);
-    void RenderCloud(Camera& camera, RenderProfiler& profiler, bool useAerialPerspective, bool outputLinear);
-
     Shader shadowShader{ "shaders/shadow/shadow.vert", "shaders/shadow/shadow.frag" };
     Shader depthPrepassShader{ "shaders/gtao/depth_prepass.vert", "shaders/gtao/depth_prepass.frag" };
     Shader testShader{ "shaders/pbr/pbr_ibl_test.vert", "shaders/pbr/pbr_ibl_test.frag" };
@@ -66,10 +77,8 @@ private:
     std::unique_ptr<Model> testModel;
     GameObject* testObject = nullptr;
 
-    rhi::TextureHandle m_shadowTexture{};
-    rhi::TextureHandle m_surfaceShadowTexture{};
-    rhi::TextureHandle m_spotShadowTexture{};
     rhi::SamplerHandle m_spotCompareSampler{};
+    rhi::TextureHandle m_dummySpotShadowDepth{};
     int penumbraLight = -1;
     int shadowSize = 512;
     int surfaceShadowSize = 2048;

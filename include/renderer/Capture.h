@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "core/Viewport.h"
+#include "rendergraph/RenderGraph.h"
 #include "rhi/RHITypes.h"
 
 class Camera;
@@ -34,8 +34,7 @@ private:
     bool EnsureTargets();
     bool SaveOutput();
 
-    Viewport hdrViewport;
-    bool hdrViewportInitialized = false;
+    rg::RenderGraph m_renderGraph;
     rhi::TextureHandle m_outputTexture{};
     int allocatedWidth = 0;
     int allocatedHeight = 0;

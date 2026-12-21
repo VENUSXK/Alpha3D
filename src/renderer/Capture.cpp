@@ -17,6 +17,7 @@
 #include "utils/RenderProfiler.h"
 
 Capture::~Capture() {
+    m_renderGraph.Shutdown();
     if (m_outputTexture && rhi::HasDevice()) {
         rhi::GetDevice().DestroyTexture(m_outputTexture);
     }
@@ -28,13 +29,6 @@ bool Capture::EnsureTargets() {
     const int maxTextureSize = static_cast<int>(device.GetCapabilities().maxTextureDimension2D);
     width = std::clamp(width, 1, maxTextureSize);
     height = std::clamp(height, 1, maxTextureSize);
-
-    if (!hdrViewportInitialized) {
-        hdrViewport.Init(static_cast<float>(width), static_cast<float>(height));
-        hdrViewportInitialized = true;
-    } else {
-        hdrViewport.Resize(static_cast<float>(width), static_cast<float>(height));
-    }
 
     if (m_outputTexture && allocatedWidth == width && allocatedHeight == height) {
         return true;
@@ -127,11 +121,20 @@ bool Capture::CaptureFrame(Scene& scene, Camera& camera, PostProcess& postProces
         return false;
     }
 
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
     camera.SetProjection(camera.GetFov(), static_cast<float>(width) / static_cast<float>(height));
-    rhi::TextureHandle hdrForTonemap{};
+    const glm::mat4 unjitteredProjection = camera.GetProjection();
+
+    rg::RGTextureDesc outDesc{};
+    outDesc.type = rhi::TextureType::Tex2D;
+    outDesc.format = rhi::Format::RGBA8_UNORM;
+    outDesc.width = static_cast<uint32_t>(width);
+    outDesc.height = static_cast<uint32_t>(height);
+    outDesc.mipLevels = 1;
+    outDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::TransferSrc;
+
     if (includeTAA && postProcess.enableTAA) {
         postProcess.ResetTAAHistory();
-        const glm::mat4 unjitteredProjection = camera.GetProjection();
         const int framesToRun = std::max(taaFrames, 1);
         for (int f = 0; f < framesToRun; ++f) {
             glm::mat4 jitteredProjection = unjitteredProjection;
@@ -140,36 +143,41 @@ bool Capture::CaptureFrame(Scene& scene, Camera& camera, PostProcess& postProces
             jitteredProjection[2][1] += jitterNDC.y;
             camera.SetProjection(jitteredProjection);
 
-            scene.Render(camera, profiler, hdrViewport);
+            m_renderGraph.BeginFrame();
+            const rg::RGTextureHandle rgOutput = m_renderGraph.ImportTexture("Capture_OutputRGBA8", m_outputTexture, outDesc);
+            scene.BuildRenderGraph(
+                m_renderGraph,
+                camera,
+                postProcess,
+                static_cast<uint32_t>(width),
+                static_cast<uint32_t>(height),
+                /*allowTAA=*/true,
+                unjitteredProjection,
+                rgOutput
+            );
+            m_renderGraph.Compile();
+            m_renderGraph.Execute(cmd, &profiler);
 
             camera.SetProjection(unjitteredProjection);
-            hdrForTonemap = postProcess.ResolveTAA(
-                hdrViewport.GetColorTexture(),
-                hdrViewport.GetDepthTexture(),
-                unjitteredProjection,
-                camera.GetView(),
-                camera.GetPosition(),
-                width,
-                height
-            );
         }
     } else {
-        scene.Render(camera, profiler, hdrViewport);
-        hdrForTonemap = hdrViewport.GetColorTexture();
+        m_renderGraph.BeginFrame();
+        const rg::RGTextureHandle rgOutput = m_renderGraph.ImportTexture("Capture_OutputRGBA8", m_outputTexture, outDesc);
+        scene.BuildRenderGraph(
+            m_renderGraph,
+            camera,
+            postProcess,
+            static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height),
+            /*allowTAA=*/false,
+            unjitteredProjection,
+            rgOutput
+        );
+        m_renderGraph.Compile();
+        m_renderGraph.Execute(cmd, &profiler);
     }
 
-    rhi::RenderingAttachmentDesc colorAtt{};
-    colorAtt.texture = m_outputTexture;
-    colorAtt.loadOp = rhi::LoadOp::DontCare;
-    colorAtt.storeOp = rhi::StoreOp::Store;
-
-    rhi::RenderingInfo outputTarget{};
-    outputTarget.renderArea = { 0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
-    outputTarget.colorAttachments = { colorAtt };
-
-    postProcess.RenderToTarget(hdrForTonemap, outputTarget);
     const bool saved = SaveOutput();
-
     camera.SetProjection(camera.GetFov(), static_cast<float>(mainWidth) / static_cast<float>(mainHeight));
     return saved;
 }

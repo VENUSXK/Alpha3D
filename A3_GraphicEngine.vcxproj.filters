@@ -343,6 +343,9 @@
     <ClInclude Include="include\renderer\Shader.h">
       <Filter>Headers\Renderer</Filter>
     </ClInclude>
+    <ClInclude Include="include\renderer\ShaderBindings.h">
+      <Filter>Headers\Renderer</Filter>
+    </ClInclude>
     <ClInclude Include="include\rendergraph\RenderGraphTypes.h">
       <Filter>Headers\RenderGraph</Filter>
     </ClInclude>

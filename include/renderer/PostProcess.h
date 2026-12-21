@@ -2,10 +2,11 @@
 
 #include <glm/glm.hpp>
 
+#include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
 
-namespace rhi {
-struct RenderingInfo;
+namespace rg {
+class RenderGraph;
 }
 
 class PostProcess {
@@ -28,31 +29,36 @@ public:
     ~PostProcess();
 
     glm::vec2 GetTAAJitterNDC(int width, int height) const;
+    void ResetTAAHistory();
 
-    rhi::TextureHandle ResolveTAA(
-        rhi::TextureHandle currentHdrTexture,
-        rhi::TextureHandle sceneDepthTexture,
+    // Registers TAA, 5-mip Bloom downsample/upsample, and Tonemap passes into RenderGraph.
+    // Disabled passes (TAA off or Bloom off) are left unread by Tonemap and culled automatically.
+    // If explicitOutputTarget is valid (e.g. Capture RGBA8), Tonemap writes & exports it;
+    // otherwise Tonemap writes to the Swapchain backbuffer.
+    void AddPasses(
+        rg::RenderGraph& graph,
+        rg::RGTextureHandle sceneColorHdr,
+        rg::RGTextureHandle sceneDepth,
         const glm::mat4& unjitteredProjection,
         const glm::mat4& view,
         const glm::vec3& cameraPos,
-        int width,
-        int height
+        uint32_t width,
+        uint32_t height,
+        bool allowTAA,
+        rg::RGTextureHandle explicitOutputTarget = {}
     );
-
-    void ResetTAAHistory();
-    void RenderToTarget(rhi::TextureHandle hdrTexture, const rhi::RenderingInfo& targetInfo);
 
 private:
     static constexpr int BLOOM_MIP_COUNT = 5;
     void EnsureShadersInitialized();
-    rhi::TextureHandle RenderBloom(rhi::TextureHandle hdrTexture, int width, int height);
-    void RecordTonemapDraw(rhi::TextureHandle hdrTexture, rhi::TextureHandle bloomTex);
+    void EnsureTAAHistoryTextures(int width, int height);
 
     rhi::ShaderHandle m_tonemapShader{};
     rhi::ShaderHandle m_taaShader{};
     rhi::ShaderHandle m_bloomDownsampleShader{};
     rhi::ShaderHandle m_bloomUpsampleShader{};
 
+    // Persistent ping-pong history imported into RenderGraph each frame
     rhi::TextureHandle m_taaHistory[2]{};
     int taaWriteIndex = 0;
     int taaFrameIndex = 0;
@@ -61,9 +67,4 @@ private:
     bool taaHistoryValid = false;
     glm::mat4 prevViewProj = glm::mat4(1.0f);
     glm::vec3 prevCameraPos = glm::vec3(0.0f);
-
-    rhi::TextureHandle m_bloomMips[BLOOM_MIP_COUNT]{};
-    glm::ivec2 bloomMipSizes[BLOOM_MIP_COUNT] = {};
-    int bloomSourceWidth = 0;
-    int bloomSourceHeight = 0;
 };

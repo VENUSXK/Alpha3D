@@ -2,9 +2,12 @@
 
 #include <glm/glm.hpp>
 
+#include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
 
-class RenderProfiler;
+namespace rg {
+class RenderGraph;
+}
 
 class GTAO {
 public:
@@ -21,17 +24,18 @@ public:
     GTAO();
     ~GTAO();
 
-    rhi::TextureHandle Render(
-        rhi::TextureHandle sceneDepthTexture,
+    // Registers half-res GTAO Horizon + H/V Bilateral Blur passes into RenderGraph.
+    // When neither GTAO nor ContactShadows is read downstream, RenderGraph culls all 3 passes automatically.
+    rg::RGTextureHandle AddPasses(
+        rg::RenderGraph& graph,
+        rg::RGTextureHandle sceneDepth,
         const glm::mat4& projection,
         const glm::vec3& viewSunDir,
-        int fullWidth,
-        int fullHeight,
-        int frameIndex,
-        RenderProfiler& profiler
+        uint32_t fullWidth,
+        uint32_t fullHeight,
+        int frameIndex
     );
 
-    rhi::TextureHandle GetTextureHandle() const { return m_gtaoTextures[0]; }
     void Unload();
 
 private:
@@ -39,7 +43,4 @@ private:
 
     rhi::ShaderHandle m_gtaoShader{};
     rhi::ShaderHandle m_blurShader{};
-    rhi::TextureHandle m_gtaoTextures[2]{};
-    int width = 0;
-    int height = 0;
 };

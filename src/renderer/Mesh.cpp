@@ -5,6 +5,7 @@
 
 #include "core/Log.h"
 #include "renderer/Shader.h"
+#include "renderer/ShaderBindings.h"
 #include "renderer/Texture.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
@@ -167,13 +168,12 @@ void Mesh::Draw(Shader& shader) {
     rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
     for (const auto& texture : textures) {
         const std::string& type = texture.GetType();
-        // 0-2: IBL, 7-9: terrain/spot/ltc, 12: atmosphere, 13: shadows.
         int slot = -1;
-        if (type == "albedo") slot = 3;
-        else if (type == "normal") slot = 4;
-        else if (type == "arm") slot = 5;
-        else if (type == "emissive") slot = 6;
-        else if (type == "occlusion") slot = 10;
+        if (type == "albedo")         slot = static_cast<int>(ShaderBindings::MainPass::kMaterialAlbedo);
+        else if (type == "normal")    slot = static_cast<int>(ShaderBindings::MainPass::kMaterialNormal);
+        else if (type == "arm")       slot = static_cast<int>(ShaderBindings::MainPass::kMaterialARM);
+        else if (type == "emissive")  slot = static_cast<int>(ShaderBindings::MainPass::kMaterialEmissive);
+        else if (type == "occlusion") slot = static_cast<int>(ShaderBindings::MainPass::kMaterialOcclusion);
         if (slot < 0) continue;
         shader.setInt("material." + type + "_1", slot);
         cmd.BindTexture(static_cast<uint32_t>(slot), texture.GetHandle());

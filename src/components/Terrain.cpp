@@ -4,11 +4,11 @@
 #include "components/SunLight.h"
 #include "renderer/Camera.h"
 #include "renderer/IBL.h"
+#include "renderer/ShaderBindings.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "scene/GameObject.h"
 #include "scene/Scene.h"
-#include "utils/RenderProfiler.h"
 
 void Terrain::Load(Scene& scene) {
     terrainModel = std::make_unique<Model>("assets/terrain/height-map.glb");
@@ -19,9 +19,14 @@ void Terrain::Load(Scene& scene) {
     terrainObject->SetScale(1.0f);
 }
 
-void Terrain::Render(Camera& camera, const IBL& lighting, const SkyAtmosphere& atmosphere, const SunLight& sunLight, RenderProfiler& profiler) {
+void Terrain::Render(
+    Camera& camera,
+    const IBL& lighting,
+    const SkyAtmosphere& atmosphere,
+    const SunLight& sunLight,
+    rhi::TextureHandle aerialPerspectiveTex
+) {
     if (!terrainObject) return;
-    A3_PROFILE_PASS(profiler, "Terrain");
     lighting.Bind(terrainShader, sunLight);
     terrainShader.setMat4("view", camera.GetView());
     terrainShader.setMat4("projection", camera.GetProjection());
@@ -31,15 +36,19 @@ void Terrain::Render(Camera& camera, const IBL& lighting, const SkyAtmosphere& a
     terrainShader.setVec3("light.intensity", sunLight.GetActiveRadiance());
     terrainShader.setFloat("groundIntersectionAngle", sunLight.groundIntersectionAngle);
 
-    const rhi::ViewportState vp = rhi::GetDevice().GetImmediateCommandList().GetViewport();
-    terrainShader.setBool("useAerialPerspective", atmosphere.parameters.useAerialPerspective);
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    const rhi::ViewportState vp = cmd.GetViewport();
+    const bool useAP = atmosphere.parameters.useAerialPerspective && aerialPerspectiveTex.IsValid();
+    terrainShader.setBool("useAerialPerspective", useAP);
     terrainShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(vp.width, vp.height, 0.0f));
     terrainShader.setFloat("aerialPerspectiveMaxDistance", atmosphere.parameters.aerialPerspectiveMaxDistance);
     terrainShader.setFloat("aerialPerspectiveDistanceScale", atmosphere.parameters.objectAerialPerspectiveDistanceScale);
     terrainShader.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere.parameters.aerialPerspectiveSize, 1));
-    terrainShader.setInt("aerialPerspectiveVolume", 12);
+    terrainShader.setInt("aerialPerspectiveVolume", static_cast<int>(ShaderBindings::MainPass::kAerialPerspective));
 
-    atmosphere.BindAerialPerspectiveVolume(12);
+    if (useAP) {
+        cmd.BindTexture(ShaderBindings::MainPass::kAerialPerspective, aerialPerspectiveTex);
+    }
     terrainObject->Draw();
 }
 

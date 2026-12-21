@@ -12,6 +12,8 @@
 #include "renderer/ltc_matrix.hpp"
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
+#include "renderer/ShaderBindings.h"
+#include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIResources.h"
@@ -326,20 +328,20 @@ void IBL::Bind(Shader& shader, const SunLight& sunLight) const {
 
     rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
 
-    shader.setInt("skyIrradianceArray", 0);
-    cmd.BindTexture(0, skyIrradianceArray);
+    shader.setInt("skyIrradianceArray", static_cast<int>(ShaderBindings::MainPass::kSkyIrradianceArray));
+    cmd.BindTexture(ShaderBindings::MainPass::kSkyIrradianceArray, skyIrradianceArray);
 
-    shader.setInt("skyPrefilterArray", 1);
-    cmd.BindTexture(1, skyPrefilterArray);
+    shader.setInt("skyPrefilterArray", static_cast<int>(ShaderBindings::MainPass::kSkyPrefilterArray));
+    cmd.BindTexture(ShaderBindings::MainPass::kSkyPrefilterArray, skyPrefilterArray);
 
-    shader.setInt("brdfLUT", 2);
-    cmd.BindTexture(2, brdfLUTTexture);
+    shader.setInt("brdfLUT", static_cast<int>(ShaderBindings::MainPass::kBrdfLUT));
+    cmd.BindTexture(ShaderBindings::MainPass::kBrdfLUT, brdfLUTTexture);
 
-    shader.setInt("ltc1", 8);
-    cmd.BindTexture(8, ltc1Texture);
+    shader.setInt("ltc1", static_cast<int>(ShaderBindings::MainPass::kLTC1));
+    cmd.BindTexture(ShaderBindings::MainPass::kLTC1, ltc1Texture);
 
-    shader.setInt("ltc2", 9);
-    cmd.BindTexture(9, ltc2Texture);
+    shader.setInt("ltc2", static_cast<int>(ShaderBindings::MainPass::kLTC2));
+    cmd.BindTexture(ShaderBindings::MainPass::kLTC2, ltc2Texture);
 
     shader.setFloat("skyIblSlice0", skySlice0);
     shader.setFloat("skyIblSlice1", skySlice1);
@@ -372,33 +374,13 @@ void IBL::BindSkyIrradianceArray(unsigned int slot) const {
     rhi::GetDevice().GetImmediateCommandList().BindTexture(slot, skyIrradianceArray);
 }
 
-void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler) {
-    A3_PROFILE_PASS(profiler, "One-time/Sky Atmosphere IBL Table");
+void IBL::EnsurePersistentResources() {
+    if (!rhi::HasDevice()) return;
+    rhi::RHIDevice& device = rhi::GetDevice();
 
-    constexpr uint32_t skyCaptureSize = 128;
     constexpr uint32_t irradianceSize = 32;
     constexpr uint32_t prefilterSize = 128;
     constexpr uint32_t maxMipLevels = 5;
-
-    rhi::RHIDevice& device = rhi::GetDevice();
-    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
-    rhi::ScopedDebugLabel label(cmd, "IBL/SkyAtmosphereTable");
-
-    rhi::TextureDesc tempCubeDesc{};
-    tempCubeDesc.type = rhi::TextureType::TexCube;
-    tempCubeDesc.format = rhi::Format::RGB16F;
-    tempCubeDesc.width = skyCaptureSize;
-    tempCubeDesc.height = skyCaptureSize;
-    tempCubeDesc.mipLevels = 0; // Full mip chain for prefilter importance sampling
-    tempCubeDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
-    tempCubeDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
-    tempCubeDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
-    tempCubeDesc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
-    tempCubeDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-    tempCubeDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-    tempCubeDesc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
-    tempCubeDesc.debugName = "IBL_TempSkyCubemap";
-    rhi::TextureHandle tempSkyCubemap = device.CreateTexture(tempCubeDesc);
 
     if (!skyIrradianceArray) {
         rhi::TextureDesc desc{};
@@ -436,6 +418,145 @@ void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& re
         desc.debugName = "IBL_SkyPrefilterArray";
         skyPrefilterArray = device.CreateTexture(desc);
     }
+
+    if (!brdfLUTTexture) {
+        BakeBRDFLUT();
+    }
+
+    if (!ltc1Texture) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RGBA32F;
+        desc.width = 64;
+        desc.height = 64;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_LTC1";
+        ltc1Texture = device.CreateTexture(desc);
+        device.UploadTextureData(ltc1Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC1);
+    }
+
+    if (!ltc2Texture) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RGBA32F;
+        desc.width = 64;
+        desc.height = 64;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_LTC2";
+        ltc2Texture = device.CreateTexture(desc);
+        device.UploadTextureData(ltc2Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC2);
+    }
+}
+
+void IBL::AddSkyAtmosphereTablePass(
+    rg::RenderGraph& graph,
+    SkyAtmosphere& atmosphere,
+    const SunLight& referenceSun,
+    Camera& camera,
+    rg::RGTextureHandle rgTransmittanceLUT,
+    rg::RGTextureHandle rgSkyViewLUT,
+    rg::RGTextureHandle& outSkyIrradianceArray,
+    rg::RGTextureHandle& outSkyPrefilterArray
+) {
+    EnsurePersistentResources();
+
+    rg::RGTextureDesc irrDesc{};
+    irrDesc.type = rhi::TextureType::TexCubeArray;
+    irrDesc.format = rhi::Format::RGB16F;
+    irrDesc.width = 32;
+    irrDesc.height = 32;
+    irrDesc.depthOrLayers = 6 * SKY_IBL_SLICES;
+    irrDesc.mipLevels = 1;
+    outSkyIrradianceArray = graph.ImportTexture("SkyIrradianceArray", skyIrradianceArray, irrDesc);
+
+    rg::RGTextureDesc prefDesc{};
+    prefDesc.type = rhi::TextureType::TexCubeArray;
+    prefDesc.format = rhi::Format::RGB16F;
+    prefDesc.width = 128;
+    prefDesc.height = 128;
+    prefDesc.depthOrLayers = 6 * SKY_IBL_SLICES;
+    prefDesc.mipLevels = 5;
+    outSkyPrefilterArray = graph.ImportTexture("SkyPrefilterArray", skyPrefilterArray, prefDesc);
+
+    rg::RGTextureDesc brdfDesc{};
+    brdfDesc.type = rhi::TextureType::Tex2D;
+    brdfDesc.format = rhi::Format::RG16F;
+    brdfDesc.width = 512;
+    brdfDesc.height = 512;
+    graph.ImportTexture("IBL_BrdfLUT", brdfLUTTexture, brdfDesc);
+
+    rg::RGTextureDesc ltcDesc{};
+    ltcDesc.type = rhi::TextureType::Tex2D;
+    ltcDesc.format = rhi::Format::RGBA32F;
+    ltcDesc.width = 64;
+    ltcDesc.height = 64;
+    graph.ImportTexture("IBL_LTC1", ltc1Texture, ltcDesc);
+    graph.ImportTexture("IBL_LTC2", ltc2Texture, ltcDesc);
+
+    if (!skyTableDirty) return;
+
+    graph.ExportTexture(outSkyIrradianceArray);
+    graph.ExportTexture(outSkyPrefilterArray);
+
+    const rg::RGTextureHandle irrHandle = outSkyIrradianceArray;
+    const rg::RGTextureHandle prefHandle = outSkyPrefilterArray;
+
+    graph.AddPass(
+        "One-time/Sky Atmosphere IBL Table",
+        [&](rg::RenderGraphBuilder& builder) {
+            if (rgTransmittanceLUT.IsValid()) builder.Write(rgTransmittanceLUT);
+            if (rgSkyViewLUT.IsValid()) builder.Write(rgSkyViewLUT);
+            builder.Write(irrHandle);
+            builder.Write(prefHandle);
+        },
+        [this, &atmosphere, &referenceSun, &camera](const rg::RenderGraphContext&) {
+            BakeSkyAtmosphereTableImpl(atmosphere, referenceSun, camera);
+        }
+    );
+}
+
+void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler) {
+    A3_PROFILE_PASS(profiler, "One-time/Sky Atmosphere IBL Table");
+    BakeSkyAtmosphereTableImpl(atmosphere, referenceSun, camera);
+}
+
+void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera) {
+    EnsurePersistentResources();
+
+    constexpr uint32_t skyCaptureSize = 128;
+    constexpr uint32_t irradianceSize = 32;
+    constexpr uint32_t prefilterSize = 128;
+    constexpr uint32_t maxMipLevels = 5;
+
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "IBL/SkyAtmosphereTable");
+
+    rhi::TextureDesc tempCubeDesc{};
+    tempCubeDesc.type = rhi::TextureType::TexCube;
+    tempCubeDesc.format = rhi::Format::RGB16F;
+    tempCubeDesc.width = skyCaptureSize;
+    tempCubeDesc.height = skyCaptureSize;
+    tempCubeDesc.mipLevels = 0; // Full mip chain for prefilter importance sampling
+    tempCubeDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+    tempCubeDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    tempCubeDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    tempCubeDesc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+    tempCubeDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.debugName = "IBL_TempSkyCubemap";
+    rhi::TextureHandle tempSkyCubemap = device.CreateTexture(tempCubeDesc);
 
     const glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
     const glm::mat4 captureViews[] = {
@@ -486,7 +607,7 @@ void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& re
 
             captureCamera.SetDirection(captureViews[face]);
             cmd.BeginRendering(renderInfo);
-            atmosphere.Render(captureCamera, profiler, tempSun, true, false);
+            atmosphere.RecordSkyDraw(captureCamera, tempSun, true, false, {}, glm::mat4(1.0f), {}, false, nullptr, 1.0f, 0.0f);
             cmd.EndRendering();
         }
 
@@ -546,45 +667,6 @@ void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& re
                 cmd.EndRendering();
             }
         }
-    }
-
-    // 4) Generate BRDF LUT once if needed
-    if (!brdfLUTTexture) {
-        BakeBRDFLUT();
-    }
-
-    // 5) Upload official 64x64 LTC1 (inverse matrix) and LTC2 (amplitude / Fresnel) LUTs once
-    if (!ltc1Texture) {
-        rhi::TextureDesc desc{};
-        desc.type = rhi::TextureType::Tex2D;
-        desc.format = rhi::Format::RGBA32F;
-        desc.width = 64;
-        desc.height = 64;
-        desc.mipLevels = 1;
-        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
-        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-        desc.debugName = "IBL_LTC1";
-        ltc1Texture = device.CreateTexture(desc);
-        device.UploadTextureData(ltc1Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC1);
-    }
-    if (!ltc2Texture) {
-        rhi::TextureDesc desc{};
-        desc.type = rhi::TextureType::Tex2D;
-        desc.format = rhi::Format::RGBA32F;
-        desc.width = 64;
-        desc.height = 64;
-        desc.mipLevels = 1;
-        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
-        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-        desc.debugName = "IBL_LTC2";
-        ltc2Texture = device.CreateTexture(desc);
-        device.UploadTextureData(ltc2Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC2);
     }
 
     device.DestroyTexture(tempSkyCubemap);

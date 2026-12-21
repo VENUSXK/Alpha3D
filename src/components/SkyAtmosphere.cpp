@@ -1,9 +1,13 @@
 #include "components/SkyAtmosphere.h"
 
+#include <algorithm>
+
 #include "components/SunLight.h"
 #include "core/Editor.h"
 #include "core/Log.h"
 #include "renderer/Camera.h"
+#include "renderer/ShaderBindings.h"
+#include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIResources.h"
@@ -32,10 +36,10 @@ void SetAtmosphereUniforms(const Shader& shader, const SkyAtmosphereParams& para
 void SetScatteringUniforms(const Shader& shader, const SkyAtmosphereParams& parameters, const SunLight& sunLight) {
     shader.setBool("useTransmittanceLUT", parameters.useTransmittanceLUT);
     shader.setBool("useSkyViewLUT", parameters.useSkyViewLUT);
-    shader.setInt("transmittanceLUT", 0);
-    shader.setInt("skyViewLUT", 1);
-    shader.setInt("shadowMap", 2);
-    shader.setInt("cloudShadowMap", 3);
+    shader.setInt("transmittanceLUT", static_cast<int>(ShaderBindings::SkyPass::kTransmittanceLUT));
+    shader.setInt("skyViewLUT", static_cast<int>(ShaderBindings::SkyPass::kSkyViewLUT));
+    shader.setInt("shadowMap", static_cast<int>(ShaderBindings::SkyPass::kTerrainShadow));
+    shader.setInt("cloudShadowMap", static_cast<int>(ShaderBindings::SkyPass::kCloudShadowCSM));
 
     shader.setFloat("lightIntensity", sunLight.intensity);
     shader.setVec3("lightColor", sunLight.baseColor);
@@ -54,6 +58,17 @@ void SetScatteringUniforms(const Shader& shader, const SkyAtmosphereParams& para
 
     shader.setInt("primarySteps", parameters.primarySteps);
     shader.setInt("lightSteps", parameters.lightSteps);
+}
+
+rg::RGTextureDesc MakeLUTDesc(const LUT& lut) {
+    rg::RGTextureDesc desc{};
+    desc.type = rhi::TextureType::Tex2D;
+    desc.format = rhi::Format::RGB16F;
+    desc.width = static_cast<uint32_t>(std::max(lut.GetWidth(), 1));
+    desc.height = static_cast<uint32_t>(std::max(lut.GetHeight(), 1));
+    desc.mipLevels = 1;
+    desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc;
+    return desc;
 }
 
 } // namespace
@@ -98,144 +113,6 @@ void SkyAtmosphere::EnsureDummyShadowResources() {
     }
 }
 
-void SkyAtmosphere::DestroyAerialPerspectiveVolume() {
-    if (rhi::HasDevice()) {
-        rhi::RHIDevice& device = rhi::GetDevice();
-        for (rhi::TextureViewHandle& v : m_aerialPerspectiveSliceViews) {
-            if (v) device.DestroyTextureView(v);
-        }
-        if (m_aerialPerspectiveTexture) {
-            device.DestroyTexture(m_aerialPerspectiveTexture);
-        }
-    }
-    m_aerialPerspectiveSliceViews.clear();
-    m_aerialPerspectiveTexture = {};
-    allocatedAerialPerspectiveSize = 0;
-}
-
-void SkyAtmosphere::AllocateAerialPerspectiveVolume() {
-    const int size = glm::max(parameters.aerialPerspectiveSize, 1);
-    if (m_aerialPerspectiveTexture && allocatedAerialPerspectiveSize == size) return;
-
-    DestroyAerialPerspectiveVolume();
-
-    rhi::RHIDevice& device = rhi::GetDevice();
-    rhi::TextureDesc desc{};
-    desc.type = rhi::TextureType::Tex3D;
-    desc.format = rhi::Format::RGBA16F;
-    desc.width = static_cast<uint32_t>(size);
-    desc.height = static_cast<uint32_t>(size);
-    desc.depthOrLayers = static_cast<uint32_t>(size);
-    desc.mipLevels = 1;
-    desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
-    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
-    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
-    desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-    desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-    desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
-    desc.debugName = "SkyAtmosphere_AerialPerspective3D";
-    m_aerialPerspectiveTexture = device.CreateTexture(desc);
-
-    m_aerialPerspectiveSliceViews.resize(static_cast<std::size_t>(size));
-    for (int slice = 0; slice < size; ++slice) {
-        rhi::TextureViewDesc viewDesc{};
-        viewDesc.texture = m_aerialPerspectiveTexture;
-        viewDesc.viewType = rhi::TextureType::Tex2D;
-        viewDesc.baseMip = 0;
-        viewDesc.mipCount = 1;
-        viewDesc.baseLayer = static_cast<uint32_t>(slice);
-        viewDesc.layerCount = 1;
-        m_aerialPerspectiveSliceViews[static_cast<std::size_t>(slice)] = device.CreateTextureView(viewDesc);
-    }
-
-    allocatedAerialPerspectiveSize = size;
-}
-
-void SkyAtmosphere::RenderAerialPerspectiveVolume(Camera& camera, const SunLight& sunLight) {
-    EnsureDummyShadowResources();
-    AllocateAerialPerspectiveVolume();
-
-    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
-    rhi::ScopedDebugLabel label(cmd, "SkyAtmosphere/AerialPerspective3D");
-
-    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
-    cmd.SetBlendState({ false });
-    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
-    cmd.SetColorWriteMask({ true, true, true, true });
-    cmd.SetScissor(false);
-    cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
-    cmd.BindVertexBuffer(0, {});
-
-    shader_sky_atmosphere.use();
-    SetAtmosphereUniforms(shader_sky_atmosphere, parameters);
-    SetScatteringUniforms(shader_sky_atmosphere, parameters, sunLight);
-
-    shader_sky_atmosphere.setMat4("invProjection", glm::inverse(camera.GetProjection()));
-    shader_sky_atmosphere.setMat4("invView", glm::inverse(camera.GetView()));
-    shader_sky_atmosphere.setVec3("cameraPos", camera.GetPosition());
-
-    shader_sky_atmosphere.setInt("MODE", 3);
-    shader_sky_atmosphere.setInt("aerialPerspectiveSliceCount", allocatedAerialPerspectiveSize);
-    shader_sky_atmosphere.setFloat("aerialPerspectiveMaxDistance", parameters.aerialPerspectiveMaxDistance);
-    shader_sky_atmosphere.setInt("aerialPerspectiveSteps", parameters.aerialPerspectiveSteps);
-    if (const LUT* lut = GetLUT("transmittance_lut.png")) lut->Bind(0);
-    if (const LUT* skyLut = GetLUT("sky_view_lut.png")) skyLut->Bind(1);
-
-    const rhi::TextureHandle shadowTex = shadowTextureHandle;
-    const rhi::TextureHandle cloudShadowTex = cloudShadowTextureHandle;
-    const bool hasCloudShadow = cloudShadowTex.IsValid() && cloudShadowStrength > 0.0f;
-
-    shader_sky_atmosphere.setBool("useVolumeShadow", shadowTex.IsValid() || hasCloudShadow);
-    shader_sky_atmosphere.setMat4("shadowViewProjection", shadowViewProjection);
-    shader_sky_atmosphere.setInt("shadowMap", 2);
-    cmd.BindTexture(2, shadowTex.IsValid() ? shadowTex : m_dummyShadowDepth);
-
-    shader_sky_atmosphere.setBool("useCloudShadow", hasCloudShadow);
-    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
-    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
-    shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
-    shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudShadowStrength);
-    shader_sky_atmosphere.setInt("cloudShadowMap", 3);
-    cmd.BindTexture(3, cloudShadowTex.IsValid() ? cloudShadowTex : m_dummyCloudShadowArray);
-
-    for (int slice = 0; slice < allocatedAerialPerspectiveSize; ++slice) {
-        rhi::RenderingAttachmentDesc colorAtt{};
-        colorAtt.view = m_aerialPerspectiveSliceViews[static_cast<std::size_t>(slice)];
-        colorAtt.loadOp = rhi::LoadOp::DontCare;
-        colorAtt.storeOp = rhi::StoreOp::Store;
-
-        rhi::RenderingInfo renderInfo{};
-        renderInfo.renderArea = {
-            0, 0,
-            static_cast<uint32_t>(allocatedAerialPerspectiveSize),
-            static_cast<uint32_t>(allocatedAerialPerspectiveSize)
-        };
-        renderInfo.colorAttachments = { colorAtt };
-
-        cmd.BeginRendering(renderInfo);
-        shader_sky_atmosphere.setInt("sliceId", slice);
-        cmd.Draw(3);
-        cmd.EndRendering();
-    }
-
-    cmd.Barrier({
-        m_aerialPerspectiveTexture,
-        rhi::PipelineStage::ColorAttachmentOutput,
-        rhi::AccessFlags::ColorAttachmentWrite,
-        rhi::PipelineStage::FragmentShader,
-        rhi::AccessFlags::ShaderSampledRead,
-        rhi::TextureLayout::General,
-        rhi::TextureLayout::General
-    });
-
-    shader_sky_atmosphere.setInt("MODE", 0);
-}
-
-void SkyAtmosphere::BindAerialPerspectiveVolume(unsigned int slot) const {
-    if (!rhi::HasDevice()) return;
-    rhi::GetDevice().GetImmediateCommandList().BindTexture(slot, m_aerialPerspectiveTexture);
-}
-
 void SkyAtmosphere::Load(Window&, const SunLight& sunLight) {
     EnsureDummyShadowResources();
 
@@ -268,10 +145,255 @@ void SkyAtmosphere::RefreshLUTsIfDirty(const SunLight& sunLight) {
     parametersDirty = false;
 }
 
-void SkyAtmosphere::Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, bool outputLinear, bool useSceneShadow) {
-    A3_PROFILE_PASS(profiler, "Atmosphere");
+void SkyAtmosphere::ImportLUTs(
+    rg::RenderGraph& graph,
+    rg::RGTextureHandle& outTransmittanceLUT,
+    rg::RGTextureHandle& outSkyViewLUT
+) {
     EnsureDummyShadowResources();
+    LUT* transLut = GetLUT("transmittance_lut.png");
+    LUT* skyLut = GetLUT("sky_view_lut.png");
+    if (!transLut || !skyLut) return;
+    transLut->Allocate();
+    skyLut->Allocate();
 
+    if (!outTransmittanceLUT.IsValid()) {
+        outTransmittanceLUT = graph.ImportTexture("TransmittanceLUT", transLut->GetTextureHandle(), MakeLUTDesc(*transLut));
+    }
+    if (!outSkyViewLUT.IsValid()) {
+        outSkyViewLUT = graph.ImportTexture("SkyViewLUT", skyLut->GetTextureHandle(), MakeLUTDesc(*skyLut));
+    }
+}
+
+void SkyAtmosphere::AddLUTPasses(
+    rg::RenderGraph& graph,
+    SunLight& sunLight,
+    float observerAltitude,
+    bool forceRefresh,
+    rg::RGTextureHandle& outTransmittanceLUT,
+    rg::RGTextureHandle& outSkyViewLUT
+) {
+    ImportLUTs(graph, outTransmittanceLUT, outSkyViewLUT);
+    LUT* transLut = GetLUT("transmittance_lut.png");
+    LUT* skyLut = GetLUT("sky_view_lut.png");
+    if (!transLut || !skyLut) return;
+
+    if (parametersDirty || forceRefresh) {
+        graph.ExportTexture(outTransmittanceLUT);
+        graph.ExportTexture(outSkyViewLUT);
+
+        graph.AddPass(
+            "SkyAtmosphere/TransmittanceLUT",
+            [&](rg::RenderGraphBuilder& builder) {
+                builder.SetColorTarget(outTransmittanceLUT, rhi::LoadOp::DontCare);
+            },
+            [this, &sunLight, observerAltitude, transLut](const rg::RenderGraphContext& ctx) {
+                rhi::RHICommandList& cmd = ctx.GetCommandList();
+                cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+                cmd.SetBlendState({ false });
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                cmd.SetColorWriteMask({ true, true, true, true });
+                cmd.SetScissor(false);
+                cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+                cmd.BindVertexBuffer(0, {});
+
+                shader_sky_atmosphere.use();
+                SetAtmosphereUniforms(shader_sky_atmosphere, parameters);
+                SetScatteringUniforms(shader_sky_atmosphere, parameters, sunLight);
+                shader_sky_atmosphere.setBool("useVolumeShadow", false);
+                shader_sky_atmosphere.setBool("useCloudShadow", false);
+                cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
+                cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+                shader_sky_atmosphere.setInt("MODE", 1);
+                shader_sky_atmosphere.setInt("transmittanceLUTSteps", parameters.transmittanceLUTSteps);
+                cmd.Draw(3);
+
+                sunLight.UpdateColorFromTransmittanceLUT(
+                    *transLut,
+                    observerAltitude,
+                    parameters.planetRadius,
+                    parameters.atmosphereRadius
+                );
+            }
+        );
+
+        const rg::RGTextureHandle transHandle = outTransmittanceLUT;
+        graph.AddPass(
+            "SkyAtmosphere/SkyViewLUT",
+            [&](rg::RenderGraphBuilder& builder) {
+                builder.Read(transHandle);
+                builder.SetColorTarget(outSkyViewLUT, rhi::LoadOp::DontCare);
+            },
+            [this, &sunLight, transHandle](const rg::RenderGraphContext& ctx) {
+                rhi::RHICommandList& cmd = ctx.GetCommandList();
+                cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+                cmd.SetBlendState({ false });
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                cmd.SetColorWriteMask({ true, true, true, true });
+                cmd.SetScissor(false);
+                cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+                cmd.BindVertexBuffer(0, {});
+
+                shader_sky_atmosphere.use();
+                SetAtmosphereUniforms(shader_sky_atmosphere, parameters);
+                SetScatteringUniforms(shader_sky_atmosphere, parameters, sunLight);
+                shader_sky_atmosphere.setBool("useVolumeShadow", false);
+                shader_sky_atmosphere.setBool("useCloudShadow", false);
+                cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, ctx.GetTexture(transHandle));
+                cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
+                cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+                shader_sky_atmosphere.setInt("MODE", 2);
+                cmd.Draw(3);
+                shader_sky_atmosphere.setInt("MODE", 0);
+                this->parametersDirty = false;
+            }
+        );
+    } else {
+        sunLight.UpdateColorFromTransmittanceLUT(
+            *transLut,
+            observerAltitude,
+            parameters.planetRadius,
+            parameters.atmosphereRadius
+        );
+    }
+}
+
+rg::RGTextureHandle SkyAtmosphere::AddAerialPerspectivePass(
+    rg::RenderGraph& graph,
+    Camera& camera,
+    const SunLight& sunLight,
+    rg::RGTextureHandle transmittanceLUT,
+    rg::RGTextureHandle skyViewLUT,
+    rg::RGTextureHandle terrainShadow,
+    const glm::mat4& terrainShadowVP,
+    rg::RGTextureHandle cloudShadow,
+    bool hasCloudShadow,
+    const glm::mat4* cloudShadowVPs,
+    float cloudDepthRange,
+    float cloudStrength
+) {
+    EnsureDummyShadowResources();
+    const uint32_t size = static_cast<uint32_t>(std::max(parameters.aerialPerspectiveSize, 1));
+
+    rg::RGTextureDesc apDesc{};
+    apDesc.type = rhi::TextureType::Tex3D;
+    apDesc.format = rhi::Format::RGBA16F;
+    apDesc.width = size;
+    apDesc.height = size;
+    apDesc.depthOrLayers = size;
+    apDesc.mipLevels = 1;
+    apDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    apDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    apDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    apDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    apDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    apDesc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+
+    const rg::RGTextureHandle aerialVolume = graph.CreateTexture("AerialPerspective3D", apDesc);
+
+    const glm::mat4 invProj = glm::inverse(camera.GetProjection());
+    const glm::mat4 invView = glm::inverse(camera.GetView());
+    const glm::vec3 camPos = camera.GetPosition();
+    const glm::mat4 csmVP0 = cloudShadowVPs ? cloudShadowVPs[0] : glm::mat4(1.0f);
+    const glm::mat4 csmVP1 = cloudShadowVPs ? cloudShadowVPs[1] : glm::mat4(1.0f);
+    const bool useCloud = hasCloudShadow && cloudShadow.IsValid() && cloudStrength > 0.0f;
+
+    graph.AddPass(
+        "SkyAtmosphere/AerialPerspective3D",
+        [&](rg::RenderGraphBuilder& builder) {
+            if (transmittanceLUT.IsValid()) builder.Read(transmittanceLUT);
+            if (skyViewLUT.IsValid()) builder.Read(skyViewLUT);
+            if (terrainShadow.IsValid()) builder.Read(terrainShadow);
+            if (useCloud) builder.Read(cloudShadow);
+            builder.Write(aerialVolume, rhi::PipelineStage::ColorAttachmentOutput, rhi::AccessFlags::ColorAttachmentWrite);
+        },
+        [=, &sunLight](const rg::RenderGraphContext& ctx) {
+            rhi::RHICommandList& cmd = ctx.GetCommandList();
+            const rhi::TextureHandle volumeRhi = ctx.GetTexture(aerialVolume);
+            const rhi::TextureHandle shadowRhi = terrainShadow.IsValid() ? ctx.GetTexture(terrainShadow) : rhi::TextureHandle{};
+            const rhi::TextureHandle cloudRhi = useCloud ? ctx.GetTexture(cloudShadow) : rhi::TextureHandle{};
+
+            cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+            cmd.SetBlendState({ false });
+            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+            cmd.SetColorWriteMask({ true, true, true, true });
+            cmd.SetScissor(false);
+            cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+            cmd.BindVertexBuffer(0, {});
+
+            shader_sky_atmosphere.use();
+            SetAtmosphereUniforms(shader_sky_atmosphere, parameters);
+            SetScatteringUniforms(shader_sky_atmosphere, parameters, sunLight);
+
+            shader_sky_atmosphere.setMat4("invProjection", invProj);
+            shader_sky_atmosphere.setMat4("invView", invView);
+            shader_sky_atmosphere.setVec3("cameraPos", camPos);
+
+            shader_sky_atmosphere.setInt("MODE", 3);
+            shader_sky_atmosphere.setInt("aerialPerspectiveSliceCount", static_cast<int>(size));
+            shader_sky_atmosphere.setFloat("aerialPerspectiveMaxDistance", parameters.aerialPerspectiveMaxDistance);
+            shader_sky_atmosphere.setInt("aerialPerspectiveSteps", parameters.aerialPerspectiveSteps);
+
+            if (transmittanceLUT.IsValid()) {
+                cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, ctx.GetTexture(transmittanceLUT));
+            }
+            if (skyViewLUT.IsValid()) {
+                cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, ctx.GetTexture(skyViewLUT));
+            }
+
+            shader_sky_atmosphere.setBool("useVolumeShadow", shadowRhi.IsValid() || useCloud);
+            shader_sky_atmosphere.setMat4("shadowViewProjection", terrainShadowVP);
+            shader_sky_atmosphere.setInt("shadowMap", static_cast<int>(ShaderBindings::SkyPass::kTerrainShadow));
+            cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, shadowRhi.IsValid() ? shadowRhi : m_dummyShadowDepth);
+
+            shader_sky_atmosphere.setBool("useCloudShadow", useCloud);
+            shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", csmVP0);
+            shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", csmVP1);
+            shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudDepthRange);
+            shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudStrength);
+            shader_sky_atmosphere.setInt("cloudShadowMap", static_cast<int>(ShaderBindings::SkyPass::kCloudShadowCSM));
+            cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, cloudRhi.IsValid() ? cloudRhi : m_dummyCloudShadowArray);
+
+            for (uint32_t slice = 0; slice < size; ++slice) {
+                rhi::RenderingAttachmentDesc colorAtt{};
+                colorAtt.texture = volumeRhi;
+                colorAtt.mipLevel = 0;
+                colorAtt.layerOrSlice = slice;
+                colorAtt.bindLayer = true;
+                colorAtt.loadOp = rhi::LoadOp::DontCare;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+
+                rhi::RenderingInfo renderInfo{};
+                renderInfo.renderArea = { 0, 0, size, size };
+                renderInfo.colorAttachments = { colorAtt };
+
+                cmd.BeginRendering(renderInfo);
+                shader_sky_atmosphere.setInt("sliceId", static_cast<int>(slice));
+                cmd.Draw(3);
+                cmd.EndRendering();
+            }
+
+            shader_sky_atmosphere.setInt("MODE", 0);
+        }
+    );
+
+    return aerialVolume;
+}
+
+void SkyAtmosphere::RecordSkyDraw(
+    Camera& camera,
+    const SunLight& sunLight,
+    bool outputLinear,
+    bool useSceneShadow,
+    rhi::TextureHandle terrainShadow,
+    const glm::mat4& terrainShadowVP,
+    rhi::TextureHandle cloudShadow,
+    bool hasCloudShadow,
+    const glm::mat4* cloudShadowVPs,
+    float cloudDepthRange,
+    float cloudStrength
+) {
+    EnsureDummyShadowResources();
     rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
     rhi::ScopedDebugLabel label(cmd, "SkyAtmosphere/Sky");
 
@@ -282,33 +404,37 @@ void SkyAtmosphere::Render(Camera& camera, RenderProfiler& profiler, const SunLi
     cmd.BindVertexBuffer(0, {});
 
     shader_sky_atmosphere.use();
+    SetAtmosphereUniforms(shader_sky_atmosphere, parameters);
+    SetScatteringUniforms(shader_sky_atmosphere, parameters, sunLight);
     shader_sky_atmosphere.setBool("outputLinear", outputLinear);
     shader_sky_atmosphere.setMat4("invProjection", glm::inverse(camera.GetProjection()));
     shader_sky_atmosphere.setMat4("invView", glm::inverse(camera.GetView()));
     shader_sky_atmosphere.setVec3("cameraPos", camera.GetPosition());
     shader_sky_atmosphere.setInt("MODE", 0);
 
-    if (const LUT* transmittanceLUT = GetLUT("transmittance_lut.png")) transmittanceLUT->Bind(0);
-    if (const LUT* skyViewLUT = GetLUT("sky_view_lut.png")) skyViewLUT->Bind(1);
+    if (const LUT* transmittanceLUT = GetLUT("transmittance_lut.png")) transmittanceLUT->Bind(ShaderBindings::SkyPass::kTransmittanceLUT);
+    if (const LUT* skyViewLUT = GetLUT("sky_view_lut.png")) skyViewLUT->Bind(ShaderBindings::SkyPass::kSkyViewLUT);
 
-    const rhi::TextureHandle shadowTex = shadowTextureHandle;
-    const rhi::TextureHandle cloudShadowTex = cloudShadowTextureHandle;
-    const bool hasCloudShadow = useSceneShadow && cloudShadowTex.IsValid() && cloudShadowStrength > 0.0f;
+    const bool useCloud = useSceneShadow && hasCloudShadow && cloudShadow.IsValid() && cloudStrength > 0.0f;
+    shader_sky_atmosphere.setBool("useVolumeShadow", (terrainShadow.IsValid() || useCloud) && useSceneShadow);
+    shader_sky_atmosphere.setMat4("shadowViewProjection", terrainShadowVP);
+    shader_sky_atmosphere.setInt("shadowMap", static_cast<int>(ShaderBindings::SkyPass::kTerrainShadow));
+    cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, terrainShadow.IsValid() ? terrainShadow : m_dummyShadowDepth);
 
-    shader_sky_atmosphere.setBool("useVolumeShadow", (shadowTex.IsValid() || hasCloudShadow) && useSceneShadow);
-    shader_sky_atmosphere.setMat4("shadowViewProjection", shadowViewProjection);
-    shader_sky_atmosphere.setInt("shadowMap", 2);
-    cmd.BindTexture(2, shadowTex.IsValid() ? shadowTex : m_dummyShadowDepth);
-
-    shader_sky_atmosphere.setBool("useCloudShadow", hasCloudShadow);
-    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
-    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
-    shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
-    shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudShadowStrength);
-    shader_sky_atmosphere.setInt("cloudShadowMap", 3);
-    cmd.BindTexture(3, cloudShadowTex.IsValid() ? cloudShadowTex : m_dummyCloudShadowArray);
+    shader_sky_atmosphere.setBool("useCloudShadow", useCloud);
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[0]", cloudShadowVPs ? cloudShadowVPs[0] : glm::mat4(1.0f));
+    shader_sky_atmosphere.setMat4("cloudShadowViewProjections[1]", cloudShadowVPs ? cloudShadowVPs[1] : glm::mat4(1.0f));
+    shader_sky_atmosphere.setFloat("cloudShadowDepthRange", cloudDepthRange);
+    shader_sky_atmosphere.setFloat("cloudShadowStrength", cloudStrength);
+    shader_sky_atmosphere.setInt("cloudShadowMap", static_cast<int>(ShaderBindings::SkyPass::kCloudShadowCSM));
+    cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, (useCloud && cloudShadow.IsValid()) ? cloudShadow : m_dummyCloudShadowArray);
 
     cmd.Draw(3);
+}
+
+void SkyAtmosphere::Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, bool outputLinear, bool useSceneShadow) {
+    A3_PROFILE_PASS(profiler, "Atmosphere");
+    RecordSkyDraw(camera, sunLight, outputLinear, useSceneShadow, {}, glm::mat4(1.0f), {}, false, nullptr, 1.0f, 0.0f);
 }
 
 void SkyAtmosphere::RenderTransmittanceLUT() {
@@ -324,7 +450,9 @@ void SkyAtmosphere::RenderSkyViewLUT() {
     LUT* lut = GetLUT("sky_view_lut.png");
     if (!lut) return;
     RenderLUT(*lut, shader_sky_atmosphere, [&](Shader& shader) {
-        if (const LUT* transmittanceLUT = GetLUT("transmittance_lut.png")) transmittanceLUT->Bind(0);
+        if (const LUT* transmittanceLUT = GetLUT("transmittance_lut.png")) {
+            transmittanceLUT->Bind(ShaderBindings::SkyPass::kTransmittanceLUT);
+        }
         shader.setInt("MODE", 2);
     });
 }
@@ -341,8 +469,6 @@ bool SkyAtmosphere::SaveSkyViewLUT(const std::string& outputPath) const {
 
 void SkyAtmosphere::Unload() {
     luts.clear();
-    DestroyAerialPerspectiveVolume();
-
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
         if (m_dummyShadowDepth) device.DestroyTexture(m_dummyShadowDepth);
@@ -395,22 +521,13 @@ bool SkyAtmosphere::RenderLUT(LUT& lut, Shader& shader, const std::function<void
     shader.use();
     shader.setBool("useVolumeShadow", false);
     shader.setBool("useCloudShadow", false);
-    shader.setInt("shadowMap", 2);
-    shader.setInt("cloudShadowMap", 3);
-    cmd.BindTexture(2, m_dummyShadowDepth);
-    cmd.BindTexture(3, m_dummyCloudShadowArray);
+    shader.setInt("shadowMap", static_cast<int>(ShaderBindings::SkyPass::kTerrainShadow));
+    shader.setInt("cloudShadowMap", static_cast<int>(ShaderBindings::SkyPass::kCloudShadowCSM));
+    cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
+    cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
     configure(shader);
     cmd.Draw(3);
     cmd.EndRendering();
 
-    cmd.Barrier({
-        lut.GetTextureHandle(),
-        rhi::PipelineStage::ColorAttachmentOutput,
-        rhi::AccessFlags::ColorAttachmentWrite,
-        rhi::PipelineStage::FragmentShader,
-        rhi::AccessFlags::ShaderSampledRead,
-        rhi::TextureLayout::General,
-        rhi::TextureLayout::General
-    });
     return true;
 }

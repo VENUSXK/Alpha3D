@@ -1,6 +1,7 @@
 #include "scene/Scene.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <glm/gtc/quaternion.hpp>
 
@@ -8,12 +9,14 @@
 #include "components/Terrain.h"
 #include "components/VolumetricCloud.h"
 #include "core/Editor.h"
-#include "core/Viewport.h"
 #include "core/Window.h"
 #include "renderer/Camera.h"
 #include "renderer/IBL.h"
 #include "renderer/Model.h"
+#include "renderer/PostProcess.h"
 #include "renderer/Shader.h"
+#include "renderer/ShaderBindings.h"
+#include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIResources.h"
@@ -81,82 +84,41 @@ void Scene::Load(Window& window) {
     addFloodLight("Flood Light (Double 1)", glm::vec3(-4.907795f, 2.936426f, -3.348058f), glm::quat(0.919394f, -0.027153f,  0.392292f,  0.009187f), 2.0f,      glm::vec3(1.0f, 1.0f, 1.0f));
     addFloodLight("Flood Light (Double 2)", glm::vec3(-4.311410f, 2.936426f, -3.881279f), glm::quat(0.946713f,  0.024908f,  0.320907f, -0.011524f), 2.0f,      glm::vec3(0.45f, 0.78f, 1.0f));
 
-    rhi::RHIDevice& device = rhi::GetDevice();
+    // Dedicated PCF compare sampler for dual raw + hardware-PCF binding of SpotShadow Tex2DArray
+    rhi::SamplerDesc sampDesc{};
+    sampDesc.minFilter = rhi::FilterMode::Linear;
+    sampDesc.magFilter = rhi::FilterMode::Linear;
+    sampDesc.addressU = rhi::AddressMode::ClampToEdge;
+    sampDesc.addressV = rhi::AddressMode::ClampToEdge;
+    sampDesc.compareEnable = true;
+    sampDesc.compareOp = rhi::CompareOp::LessEqual;
+    sampDesc.debugName = "Scene_SpotCompareSampler";
+    m_spotCompareSampler = rhi::GetDevice().CreateSampler(sampDesc);
 
-    // 1) Terrain / volume directional shadow texture (hardware PCF compare)
-    {
-        rhi::TextureDesc desc{};
-        desc.type = rhi::TextureType::Tex2D;
-        desc.format = rhi::Format::D32F;
-        desc.width = static_cast<uint32_t>(shadowSize);
-        desc.height = static_cast<uint32_t>(shadowSize);
-        desc.mipLevels = 1;
-        desc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
-        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
-        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.compareEnable = true;
-        desc.defaultSampler.compareOp = rhi::CompareOp::LessEqual;
-        desc.debugName = "Scene_TerrainShadow2D";
-        m_shadowTexture = device.CreateTexture(desc);
-    }
-
-    // 2) 4-Cascade Surface CSM raw depth array
-    {
-        rhi::TextureDesc desc{};
-        desc.type = rhi::TextureType::Tex2DArray;
-        desc.format = rhi::Format::D32F;
-        desc.width = static_cast<uint32_t>(surfaceShadowSize);
-        desc.height = static_cast<uint32_t>(surfaceShadowSize);
-        desc.depthOrLayers = SURFACE_SHADOW_CASCADES;
-        desc.mipLevels = 1;
-        desc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
-        desc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
-        desc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
-        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.compareEnable = false;
-        desc.debugName = "Scene_SurfaceShadowCSM4";
-        m_surfaceShadowTexture = device.CreateTexture(desc);
-    }
-
-    // 3) Spot light raw depth array + dedicated PCF compare sampler
-    {
-        rhi::TextureDesc desc{};
-        desc.type = rhi::TextureType::Tex2DArray;
-        desc.format = rhi::Format::D32F;
-        desc.width = static_cast<uint32_t>(spotShadowSize);
-        desc.height = static_cast<uint32_t>(spotShadowSize);
-        desc.depthOrLayers = MAX_SPOT_LIGHTS;
-        desc.mipLevels = 1;
-        desc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
-        desc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
-        desc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
-        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
-        desc.defaultSampler.compareEnable = false;
-        desc.debugName = "Scene_SpotShadowArray";
-        m_spotShadowTexture = device.CreateTexture(desc);
-    }
-
-    {
-        rhi::SamplerDesc sampDesc{};
-        sampDesc.minFilter = rhi::FilterMode::Linear;
-        sampDesc.magFilter = rhi::FilterMode::Linear;
-        sampDesc.addressU = rhi::AddressMode::ClampToEdge;
-        sampDesc.addressV = rhi::AddressMode::ClampToEdge;
-        sampDesc.compareEnable = true;
-        sampDesc.compareOp = rhi::CompareOp::LessEqual;
-        sampDesc.debugName = "Scene_SpotCompareSampler";
-        m_spotCompareSampler = device.CreateSampler(sampDesc);
-    }
+    // 1x1x1 D32F fallback so disabling all SpotLights never binds texture 0 to a shadow compare sampler
+    rhi::TextureDesc dummySpotDesc{};
+    dummySpotDesc.type = rhi::TextureType::Tex2DArray;
+    dummySpotDesc.format = rhi::Format::D32F;
+    dummySpotDesc.width = 1;
+    dummySpotDesc.height = 1;
+    dummySpotDesc.depthOrLayers = 1;
+    dummySpotDesc.mipLevels = 1;
+    dummySpotDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    dummySpotDesc.debugName = "Scene_DummySpotShadowDepth";
+    m_dummySpotShadowDepth = rhi::GetDevice().CreateTexture(dummySpotDesc);
 }
 
-void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetViewport) {
-    const int vpWidth = static_cast<int>(targetViewport.GetWidth());
-    const int vpHeight = static_cast<int>(targetViewport.GetHeight());
-    if (vpWidth <= 0 || vpHeight <= 0) return;
+void Scene::BuildRenderGraph(
+    rg::RenderGraph& graph,
+    Camera& camera,
+    PostProcess& postProcess,
+    uint32_t targetWidth,
+    uint32_t targetHeight,
+    bool allowTAA,
+    const glm::mat4& unjitteredProjection,
+    rg::RGTextureHandle explicitOutputTarget
+) {
+    if (targetWidth == 0 || targetHeight == 0 || !terrain || !atmosphere || !volumetric_cloud) return;
 
     std::vector<glm::vec3> shadowCorners;
     shadowCorners.reserve(16);
@@ -169,15 +131,23 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
 
     glm::vec3 shadowCenter(0.0f);
     for (const glm::vec3& corner : shadowCorners) shadowCenter += corner;
-    shadowCenter /= float(shadowCorners.size());
+    shadowCenter /= static_cast<float>(shadowCorners.size());
 
     float shadowRadius = 1.0f;
-    for (const glm::vec3& corner : shadowCorners) shadowRadius = glm::max(shadowRadius, glm::length(corner - shadowCenter));
+    for (const glm::vec3& corner : shadowCorners) {
+        shadowRadius = glm::max(shadowRadius, glm::length(corner - shadowCenter));
+    }
 
     const float shadowMargin = glm::max(shadowRadius * 0.01f, 1.0f);
     const glm::vec3 sunDirection = glm::normalize(sunLight.GetActiveDirection());
-    const glm::vec3 shadowUp = glm::abs(sunDirection.y) > 0.99f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
-    const glm::mat4 shadowView = glm::lookAt(shadowCenter + sunDirection * (shadowRadius + shadowMargin + 1.0f), shadowCenter, shadowUp);
+    const glm::vec3 shadowUp = glm::abs(sunDirection.y) > 0.99f
+        ? glm::vec3(0.0f, 0.0f, 1.0f)
+        : glm::vec3(0.0f, 1.0f, 0.0f);
+    const glm::mat4 shadowView = glm::lookAt(
+        shadowCenter + sunDirection * (shadowRadius + shadowMargin + 1.0f),
+        shadowCenter,
+        shadowUp
+    );
 
     glm::vec3 minPosition(std::numeric_limits<float>::max());
     glm::vec3 maxPosition(-std::numeric_limits<float>::max());
@@ -197,10 +167,10 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
     const glm::mat4 shadowViewProjection = shadowProjection * shadowView;
 
     // 4-Cascade CSM fitted to camera sub-frusta with texel snapping to prevent shimmering
-    const float cascadeSplits[SURFACE_SHADOW_CASCADES] = { 30.0f, 120.0f, 500.0f, 2500.0f };
-    glm::mat4 surfaceShadowMatrices[SURFACE_SHADOW_CASCADES];
-    float surfaceShadowTexelSizes[SURFACE_SHADOW_CASCADES] = {};
-    float surfaceShadowDepthRanges[SURFACE_SHADOW_CASCADES] = {};
+    constexpr std::array<float, SURFACE_SHADOW_CASCADES> cascadeSplits = { 30.0f, 120.0f, 500.0f, 2500.0f };
+    std::array<glm::mat4, SURFACE_SHADOW_CASCADES> surfaceShadowMatrices{};
+    std::array<float, SURFACE_SHADOW_CASCADES> surfaceShadowTexelSizes{};
+    std::array<float, SURFACE_SHADOW_CASCADES> surfaceShadowDepthRanges{};
 
     const glm::mat4 camProj = camera.GetProjection();
     const float aspect = (glm::abs(camProj[0][0]) > 1e-6f) ? (camProj[1][1] / camProj[0][0]) : 1.0f;
@@ -234,7 +204,7 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
         }
         cascadeRadius = glm::ceil(cascadeRadius * 16.0f) / 16.0f;
 
-        const float texelWorldSize = (cascadeRadius * 2.0f) / float(surfaceShadowSize);
+        const float texelWorldSize = (cascadeRadius * 2.0f) / static_cast<float>(surfaceShadowSize);
         surfaceShadowTexelSizes[c] = texelWorldSize;
 
         const float zBackPull = 2000.0f;
@@ -255,14 +225,9 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
         prevSplit = splitFar;
     }
 
-    rhi::RHIDevice& device = rhi::GetDevice();
-    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
-
     // Update flood lights from parent object's live transform/rotation matrix
     const glm::mat4 floodParentModel = testObject ? testObject->GetTransform().GetModelMatrix() : glm::mat4(1.0f);
     const glm::mat3 floodParentRot = glm::mat3(floodParentModel);
-    glm::mat4 spotShadowMatrices[MAX_SPOT_LIGHTS] = { glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f) };
-    int activeSpotCount = 0;
     for (PointLight& pl : pointLights) {
         pl.position = glm::vec3(floodParentModel * glm::vec4(pl.localPosition, 1.0f));
         pl.right = glm::normalize(floodParentRot * pl.localRight);
@@ -271,31 +236,35 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
     }
 
     // =========================================================================
-    // Pass Group 1: Shadow Maps (Terrain 2D + Surface 4-Cascade CSM + Spot Lights)
+    // Pass Group 1: Transient Shadow Maps (SunTerrain + SunCSM[4] + SpotShadow[3])
     // =========================================================================
-    int penumbraLayer = -1;
-    glm::vec4 spotShadowParams[MAX_SPOT_LIGHTS] = {};
-    {
-        rhi::ScopedDebugLabel shadowLabel(cmd, "Scene/ShadowMaps");
-        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
-        cmd.SetBlendState({ false });
-        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, /*polygonOffsetEnable=*/true, 2.0f, 4.0f });
-        cmd.SetScissor(false);
+    rg::RGTextureDesc terrainShadowDesc{};
+    terrainShadowDesc.type = rhi::TextureType::Tex2D;
+    terrainShadowDesc.format = rhi::Format::D32F;
+    terrainShadowDesc.width = static_cast<uint32_t>(shadowSize);
+    terrainShadowDesc.height = static_cast<uint32_t>(shadowSize);
+    terrainShadowDesc.mipLevels = 1;
+    terrainShadowDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    terrainShadowDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    terrainShadowDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    terrainShadowDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    terrainShadowDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    terrainShadowDesc.defaultSampler.compareEnable = true;
+    terrainShadowDesc.defaultSampler.compareOp = rhi::CompareOp::LessEqual;
+    const rg::RGTextureHandle rgTerrainShadow = graph.CreateTexture("SunTerrainShadow", terrainShadowDesc);
 
-        // 1a) Terrain volume directional shadow
-        {
-            rhi::RenderingAttachmentDesc depthAtt{};
-            depthAtt.texture = m_shadowTexture;
-            depthAtt.loadOp = rhi::LoadOp::Clear;
-            depthAtt.storeOp = rhi::StoreOp::Store;
-            depthAtt.clearDepth = 1.0f;
+    graph.AddPass(
+        "Shadow/SunTerrain",
+        [&](rg::RenderGraphBuilder& builder) {
+            builder.SetDepthTarget(rgTerrainShadow, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
+        },
+        [this, shadowViewProjection](const rg::RenderGraphContext& ctx) {
+            rhi::RHICommandList& cmd = ctx.GetCommandList();
+            cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+            cmd.SetBlendState({ false });
+            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
+            cmd.SetScissor(false);
 
-            rhi::RenderingInfo info{};
-            info.renderArea = { 0, 0, static_cast<uint32_t>(shadowSize), static_cast<uint32_t>(shadowSize) };
-            info.hasDepthAttachment = true;
-            info.depthAttachment = depthAtt;
-
-            cmd.BeginRendering(info);
             shadowShader.use();
             shadowShader.setVec4("spotEmitter", glm::vec4(0.0f));
             shadowShader.setMat4("shadowViewProjection", shadowViewProjection);
@@ -303,41 +272,81 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
                 if (object->GetName() == "cloudVolume") continue;
                 object->Draw(shadowShader);
             }
-            cmd.EndRendering();
+            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
         }
+    );
 
-        // 1b) 4-Cascade Surface CSM
-        for (int shadowLayer = 0; shadowLayer < SURFACE_SHADOW_CASCADES; ++shadowLayer) {
-            rhi::RenderingAttachmentDesc depthAtt{};
-            depthAtt.texture = m_surfaceShadowTexture;
-            depthAtt.mipLevel = 0;
-            depthAtt.layerOrSlice = static_cast<uint32_t>(shadowLayer);
-            depthAtt.bindLayer = true;
-            depthAtt.loadOp = rhi::LoadOp::Clear;
-            depthAtt.storeOp = rhi::StoreOp::Store;
-            depthAtt.clearDepth = 1.0f;
+    rg::RGTextureDesc csmDesc{};
+    csmDesc.type = rhi::TextureType::Tex2DArray;
+    csmDesc.format = rhi::Format::D32F;
+    csmDesc.width = static_cast<uint32_t>(surfaceShadowSize);
+    csmDesc.height = static_cast<uint32_t>(surfaceShadowSize);
+    csmDesc.depthOrLayers = SURFACE_SHADOW_CASCADES;
+    csmDesc.mipLevels = 1;
+    csmDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    csmDesc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
+    csmDesc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
+    csmDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    csmDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    csmDesc.defaultSampler.compareEnable = false;
+    const rg::RGTextureHandle rgSurfaceCSM = graph.CreateTexture("SunCSM", csmDesc);
 
-            rhi::RenderingInfo info{};
-            info.renderArea = { 0, 0, static_cast<uint32_t>(surfaceShadowSize), static_cast<uint32_t>(surfaceShadowSize) };
-            info.hasDepthAttachment = true;
-            info.depthAttachment = depthAtt;
+    for (uint32_t cascade = 0; cascade < SURFACE_SHADOW_CASCADES; ++cascade) {
+        const glm::mat4 cascadeVP = surfaceShadowMatrices[cascade];
+        const std::string passName = "Shadow/SunCSM" + std::to_string(cascade);
+        graph.AddPass(
+            passName.c_str(),
+            [&](rg::RenderGraphBuilder& builder) {
+                builder.SetDepthTarget(rgSurfaceCSM, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store, 0, cascade, true);
+            },
+            [this, cascadeVP](const rg::RenderGraphContext& ctx) {
+                rhi::RHICommandList& cmd = ctx.GetCommandList();
+                cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+                cmd.SetBlendState({ false });
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
+                cmd.SetScissor(false);
 
-            cmd.BeginRendering(info);
-            shadowShader.use();
-            shadowShader.setVec4("spotEmitter", glm::vec4(0.0f));
-            shadowShader.setMat4("shadowViewProjection", surfaceShadowMatrices[shadowLayer]);
-            for (const auto& object : game_objects) {
-                if (object->GetName() == "cloudVolume") continue;
-                object->Draw(shadowShader);
+                shadowShader.use();
+                shadowShader.setVec4("spotEmitter", glm::vec4(0.0f));
+                shadowShader.setMat4("shadowViewProjection", cascadeVP);
+                for (const auto& object : game_objects) {
+                    if (object->GetName() == "cloudVolume") continue;
+                    object->Draw(shadowShader);
+                }
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
             }
-            cmd.EndRendering();
-        }
+        );
+    }
 
-        // 1c) Flood Spotlight perspective shadow maps
-        for (int i = 0; i < int(pointLights.size()); ++i) {
-            const PointLight& pl = pointLights[i];
-            if (!pl.enabled || pl.intensity <= 0.0f || activeSpotCount >= MAX_SPOT_LIGHTS) continue;
+    rg::RGTextureDesc spotDesc{};
+    spotDesc.type = rhi::TextureType::Tex2DArray;
+    spotDesc.format = rhi::Format::D32F;
+    spotDesc.width = static_cast<uint32_t>(spotShadowSize);
+    spotDesc.height = static_cast<uint32_t>(spotShadowSize);
+    spotDesc.depthOrLayers = MAX_SPOT_LIGHTS;
+    spotDesc.mipLevels = 1;
+    spotDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    spotDesc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
+    spotDesc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
+    spotDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    spotDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    spotDesc.defaultSampler.compareEnable = false;
+    const rg::RGTextureHandle rgSpotShadow = graph.CreateTexture("SpotShadow", spotDesc);
+
+    std::array<glm::mat4, MAX_SPOT_LIGHTS> spotShadowMatrices = { glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f) };
+    std::array<glm::vec4, MAX_SPOT_LIGHTS> spotShadowParams{};
+    int activeSpotCount = 0;
+    int penumbraLayer = -1;
+    const float emitterRadius = 0.5f * glm::length(floodParentRot[0]);
+
+    for (int i = 0; i < static_cast<int>(pointLights.size()) && i < MAX_SPOT_LIGHTS; ++i) {
+        const PointLight& pl = pointLights[i];
+        const std::string passName = "Shadow/Spot" + std::to_string(i);
+
+        if (pl.enabled && pl.intensity > 0.0f && activeSpotCount < MAX_SPOT_LIGHTS) {
+            const uint32_t slot = static_cast<uint32_t>(activeSpotCount);
             if (penumbraLight == i) penumbraLayer = activeSpotCount;
+
             const glm::vec3 spotDir = glm::normalize(pl.direction);
             const glm::vec3 spotUp = glm::normalize(pl.up);
             const float angleX = glm::clamp(pl.barnAngleX, 1.0f, 85.0f);
@@ -349,78 +358,121 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
             const float spotFar = glm::max(pl.range, 2.0f);
             const glm::mat4 spotProj = glm::perspective(glm::radians(angleY * 2.0f), spotAspect, spotNear, spotFar);
             const glm::mat4 spotView = glm::lookAt(pl.position, pl.position + spotDir, spotUp);
-            spotShadowMatrices[activeSpotCount] = spotProj * spotView;
+
+            const glm::mat4 spotVP = spotProj * spotView;
+            const glm::vec4 spotEmitter(pl.position, emitterRadius);
+            spotShadowMatrices[activeSpotCount] = spotVP;
             spotShadowParams[activeSpotCount] = glm::vec4(spotNear, spotFar, pl.width, pl.height);
-
-            rhi::RenderingAttachmentDesc depthAtt{};
-            depthAtt.texture = m_spotShadowTexture;
-            depthAtt.mipLevel = 0;
-            depthAtt.layerOrSlice = static_cast<uint32_t>(activeSpotCount);
-            depthAtt.bindLayer = true;
-            depthAtt.loadOp = rhi::LoadOp::Clear;
-            depthAtt.storeOp = rhi::StoreOp::Store;
-            depthAtt.clearDepth = 1.0f;
-
-            rhi::RenderingInfo info{};
-            info.renderArea = { 0, 0, static_cast<uint32_t>(spotShadowSize), static_cast<uint32_t>(spotShadowSize) };
-            info.hasDepthAttachment = true;
-            info.depthAttachment = depthAtt;
-
-            cmd.BeginRendering(info);
-            shadowShader.use();
-            shadowShader.setMat4("shadowViewProjection", spotShadowMatrices[activeSpotCount]);
-            shadowShader.setVec4("spotEmitter", glm::vec4(pl.position, 0.5f * glm::length(floodParentRot[0])));
-            for (const auto& object : game_objects) {
-                if (object->GetName() == "cloudVolume") continue;
-                object->Draw(shadowShader);
-            }
-            cmd.EndRendering();
             ++activeSpotCount;
+
+            graph.AddPass(
+                passName.c_str(),
+                [&](rg::RenderGraphBuilder& builder) {
+                    builder.SetDepthTarget(rgSpotShadow, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store, 0, slot, true);
+                },
+                [this, spotVP, spotEmitter](const rg::RenderGraphContext& ctx) {
+                    rhi::RHICommandList& cmd = ctx.GetCommandList();
+                    cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+                    cmd.SetBlendState({ false });
+                    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
+                    cmd.SetScissor(false);
+
+                    shadowShader.use();
+                    shadowShader.setMat4("shadowViewProjection", spotVP);
+                    shadowShader.setVec4("spotEmitter", spotEmitter);
+                    for (const auto& object : game_objects) {
+                        if (object->GetName() == "cloudVolume") continue;
+                        object->Draw(shadowShader);
+                    }
+                    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                }
+            );
+        } else {
+            // Register disabled spotlight shadow pass against an unreferenced target so Dead-Pass Culling culls it
+            rg::RGTextureDesc culledDesc = terrainShadowDesc;
+            culledDesc.width = static_cast<uint32_t>(spotShadowSize);
+            culledDesc.height = static_cast<uint32_t>(spotShadowSize);
+            culledDesc.defaultSampler.compareEnable = false;
+            const std::string culledTexName = "SpotShadow_Culled" + std::to_string(i);
+            const rg::RGTextureHandle rgCulledSpot = graph.CreateTexture(culledTexName.c_str(), culledDesc);
+            graph.AddPass(
+                passName.c_str(),
+                [&](rg::RenderGraphBuilder& builder) {
+                    builder.SetDepthTarget(rgCulledSpot, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
+                },
+                [](const rg::RenderGraphContext&) {}
+            );
         }
-
-        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
-    }
-
-    atmosphere->shadowTextureHandle = m_shadowTexture;
-    atmosphere->shadowViewProjection = shadowViewProjection;
-
-    // =========================================================================
-    // Pass Group 2: One-time / On-dirty Sky Atmosphere IBL Table
-    // =========================================================================
-    if (ibl.IsSkyTableDirty()) {
-        ibl.RenderSkyAtmosphereTable(*atmosphere, sunLight, camera, profiler);
     }
 
     // =========================================================================
-    // Pass Group 3: Volumetric Cloud Shadow CSM
+    // Pass Group 2: Persistent Imports & One-time / On-dirty Sky IBL Table
     // =========================================================================
-    volumetric_cloud->RenderShadowMap(camera, sunLight, profiler);
-    const bool hasCloudShadow = volumetric_cloud->IsCloudShadowActive();
-    atmosphere->cloudShadowTextureHandle = hasCloudShadow ? volumetric_cloud->GetCloudShadowTextureHandle() : rhi::TextureHandle{};
-    atmosphere->cloudShadowViewProjections[0] = volumetric_cloud->GetCloudShadowViewProjection(0);
-    atmosphere->cloudShadowViewProjections[1] = volumetric_cloud->GetCloudShadowViewProjection(1);
-    atmosphere->cloudShadowDepthRange = volumetric_cloud->GetCloudShadowDepthRange();
-    atmosphere->cloudShadowStrength = hasCloudShadow ? volumetric_cloud->parameters.cloudShadowStrength : 0.0f;
+    rg::RGTextureHandle rgTransLUT{};
+    rg::RGTextureHandle rgSkyViewLUT{};
+    atmosphere->ImportLUTs(graph, rgTransLUT, rgSkyViewLUT);
+
+    const bool iblWasDirty = ibl.IsSkyTableDirty();
+    rg::RGTextureHandle rgSkyIrradiance{};
+    rg::RGTextureHandle rgSkyPrefilter{};
+    ibl.AddSkyAtmosphereTablePass(
+        graph,
+        *atmosphere,
+        sunLight,
+        camera,
+        rgTransLUT,
+        rgSkyViewLUT,
+        rgSkyIrradiance,
+        rgSkyPrefilter
+    );
+
+    volumetric_cloud->ImportPersistentResources(graph);
+
+    // =========================================================================
+    // Pass Group 3: Volumetric Cloud Shadow CSM (auto-culled when disabled)
+    // =========================================================================
+    bool hasCloudShadow = false;
+    const rg::RGTextureHandle rgCloudCSM = volumetric_cloud->AddShadowMapPasses(graph, camera, sunLight, hasCloudShadow);
+    const std::array<glm::mat4, 2> cloudShadowVPs = {
+        volumetric_cloud->GetCloudShadowViewProjections()[0],
+        volumetric_cloud->GetCloudShadowViewProjections()[1]
+    };
+    const float cloudDepthRange = volumetric_cloud->GetCloudShadowDepthRange();
+    const float cloudShadowStrength = hasCloudShadow ? volumetric_cloud->parameters.cloudShadowStrength : 0.0f;
 
     ++frameIndex;
+    const int currentFrameIndex = frameIndex;
 
     // =========================================================================
     // Pass Group 4: Depth Pre-Pass + Half-Res GTAO & Contact Shadows
+    // (Separated onto transient ScenePreDepth so disabling GTAO + ContactShadows
+    //  culls DepthPrePass + all 3 GTAO passes and frees ScenePreDepth!)
     // =========================================================================
-    const rhi::TextureHandle sceneDepthTex = targetViewport.GetDepthTexture();
-    const bool runDepthEffects = (gtao.enabled || gtao.enableContactShadows) && sceneDepthTex.IsValid();
-    rhi::TextureHandle gtaoTex{};
-    if (runDepthEffects) {
-        {
-            A3_PROFILE_PASS(profiler, "Depth Pre-Pass");
-            rhi::ScopedDebugLabel depthLabel(cmd, "Scene/DepthPrePass");
+    rg::RGTextureDesc sceneDepthDesc{};
+    sceneDepthDesc.type = rhi::TextureType::Tex2D;
+    sceneDepthDesc.format = rhi::Format::D24_UNORM;
+    sceneDepthDesc.width = targetWidth;
+    sceneDepthDesc.height = targetHeight;
+    sceneDepthDesc.mipLevels = 1;
+    sceneDepthDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    sceneDepthDesc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
+    sceneDepthDesc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
+    sceneDepthDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    sceneDepthDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
 
-            rhi::RenderingInfo prepassInfo = targetViewport.MakeRenderingInfo(rhi::LoadOp::Clear, rhi::LoadOp::Clear, true);
-            cmd.BeginRendering(prepassInfo);
+    const rg::RGTextureHandle rgScenePreDepth = graph.CreateTexture("ScenePreDepth", sceneDepthDesc);
+    graph.AddPass(
+        "Scene/DepthPrePass",
+        [&](rg::RenderGraphBuilder& builder) {
+            builder.SetDepthTarget(rgScenePreDepth, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
+        },
+        [this, &camera](const rg::RenderGraphContext& ctx) {
+            rhi::RHICommandList& cmd = ctx.GetCommandList();
             cmd.SetColorWriteMask({ false, false, false, false });
             cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
             cmd.SetBlendState({ false });
             cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+            cmd.SetScissor(false);
 
             depthPrepassShader.use();
             depthPrepassShader.setMat4("view", camera.GetView());
@@ -430,27 +482,256 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
                 object->Draw(depthPrepassShader);
             }
             cmd.SetColorWriteMask({ true, true, true, true });
-            cmd.EndRendering();
-
-            cmd.Barrier({
-                sceneDepthTex,
-                rhi::PipelineStage::LateFragmentTests,
-                rhi::AccessFlags::DepthStencilWrite,
-                rhi::PipelineStage::FragmentShader,
-                rhi::AccessFlags::ShaderSampledRead,
-                rhi::TextureLayout::General,
-                rhi::TextureLayout::General
-            });
         }
+    );
 
-        const glm::vec3 viewSunDir = glm::normalize(glm::mat3(camera.GetView()) * sunDirection);
-        gtaoTex = gtao.Render(sceneDepthTex, camera.GetProjection(), viewSunDir, vpWidth, vpHeight, frameIndex, profiler);
-    }
+    const glm::vec3 viewSunDir = glm::normalize(glm::mat3(camera.GetView()) * sunDirection);
+    const rg::RGTextureHandle rgGTAO = gtao.AddPasses(
+        graph,
+        rgScenePreDepth,
+        camera.GetProjection(),
+        viewSunDir,
+        targetWidth,
+        targetHeight,
+        currentFrameIndex
+    );
+    const bool wantGTAO = (gtao.enabled || gtao.enableContactShadows) && rgGTAO.IsValid();
 
     // =========================================================================
     // Pass Group 5: Offscreen Sky LUT Refresh & 32^3 Aerial Perspective Volume
     // =========================================================================
-    atmosphere->RefreshLUTsIfDirty(sunLight);
+    const float observerHeight = atmosphere->parameters.cameraHeight + camera.GetPosition().y;
+    atmosphere->AddLUTPasses(graph, sunLight, observerHeight, /*forceRefresh=*/iblWasDirty, rgTransLUT, rgSkyViewLUT);
+
+    const rg::RGTextureHandle rgAerialPerspective = atmosphere->AddAerialPerspectivePass(
+        graph,
+        camera,
+        sunLight,
+        rgTransLUT,
+        rgSkyViewLUT,
+        rgTerrainShadow,
+        shadowViewProjection,
+        rgCloudCSM,
+        hasCloudShadow,
+        cloudShadowVPs.data(),
+        cloudDepthRange,
+        cloudShadowStrength
+    );
+    const bool wantAerialPerspective = atmosphere->parameters.useAerialPerspective && rgAerialPerspective.IsValid();
+
+    // =========================================================================
+    // Pass Group 6: Main HDR Scene Pass (Sky -> Terrain -> PBR Objects -> Cloud)
+    // =========================================================================
+    rg::RGTextureDesc sceneColorDesc{};
+    sceneColorDesc.type = rhi::TextureType::Tex2D;
+    sceneColorDesc.format = rhi::Format::RGBA16F;
+    sceneColorDesc.width = targetWidth;
+    sceneColorDesc.height = targetHeight;
+    sceneColorDesc.mipLevels = 1;
+    sceneColorDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    sceneColorDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    sceneColorDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    sceneColorDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    sceneColorDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+
+    const rg::RGTextureHandle rgSceneColorHDR = graph.CreateTexture("SceneColorHDR", sceneColorDesc);
+    const rg::RGTextureHandle rgSceneDepth = graph.CreateTexture("SceneDepth", sceneDepthDesc);
+
+    const std::vector<PointLight> capturedPointLights = pointLights;
+
+    graph.AddPass(
+        "Scene/MainHDR",
+        [&](rg::RenderGraphBuilder& builder) {
+            if (rgTransLUT.IsValid()) builder.Read(rgTransLUT);
+            if (rgSkyViewLUT.IsValid()) builder.Read(rgSkyViewLUT);
+            if (rgSkyIrradiance.IsValid()) builder.Read(rgSkyIrradiance);
+            if (rgSkyPrefilter.IsValid()) builder.Read(rgSkyPrefilter);
+            builder.Read(rgTerrainShadow);
+            builder.Read(rgSurfaceCSM);
+            if (activeSpotCount > 0) builder.Read(rgSpotShadow);
+            if (hasCloudShadow && rgCloudCSM.IsValid()) builder.Read(rgCloudCSM);
+            if (wantGTAO) builder.Read(rgGTAO);
+            if (wantAerialPerspective) builder.Read(rgAerialPerspective);
+
+            builder.SetColorTarget(rgSceneColorHDR, rhi::LoadOp::Clear, { 0.0f, 0.0f, 0.0f, 1.0f });
+            builder.SetDepthTarget(rgSceneDepth, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
+        },
+        [=, &camera](const rg::RenderGraphContext& ctx) {
+            rhi::RHICommandList& cmd = ctx.GetCommandList();
+
+            const rhi::TextureHandle terrainShadowRhi = ctx.GetTexture(rgTerrainShadow);
+            const rhi::TextureHandle surfaceCSMRhi = ctx.GetTexture(rgSurfaceCSM);
+            const rhi::TextureHandle spotShadowRhi = (activeSpotCount > 0) ? ctx.GetTexture(rgSpotShadow) : rhi::TextureHandle{};
+            const rhi::TextureHandle cloudCSMRhi = (hasCloudShadow && rgCloudCSM.IsValid()) ? ctx.GetTexture(rgCloudCSM) : rhi::TextureHandle{};
+            const rhi::TextureHandle gtaoRhi = wantGTAO ? ctx.GetTexture(rgGTAO) : rhi::TextureHandle{};
+            const rhi::TextureHandle aerialRhi = wantAerialPerspective ? ctx.GetTexture(rgAerialPerspective) : rhi::TextureHandle{};
+
+            atmosphere->RecordSkyDraw(
+                camera,
+                sunLight,
+                true,
+                true,
+                terrainShadowRhi,
+                shadowViewProjection,
+                cloudCSMRhi,
+                hasCloudShadow,
+                cloudShadowVPs.data(),
+                cloudDepthRange,
+                cloudShadowStrength
+            );
+            if (const LUT* transmittanceLUT = atmosphere->GetTransmittanceLUT()) {
+                const float obsH = atmosphere->parameters.cameraHeight + camera.GetPosition().y;
+                sunLight.UpdateColorFromTransmittanceLUT(
+                    *transmittanceLUT,
+                    obsH,
+                    atmosphere->parameters.planetRadius,
+                    atmosphere->parameters.atmosphereRadius
+                );
+            }
+
+            cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+            cmd.SetBlendState({ false });
+            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+            cmd.SetColorWriteMask({ true, true, true, true });
+
+            for (Shader* shader : { &terrain->terrainShader, &testShader }) {
+                shader->use();
+                shader->setInt("frameIndex", currentFrameIndex);
+                shader->setBool("useGTAO", gtao.enabled && gtaoRhi.IsValid());
+                shader->setBool("useContactShadows", gtao.enableContactShadows && gtaoRhi.IsValid() && sunDirection.y > 0.02f);
+                shader->setBool("gtaoMultiBounce", gtao.multiBounce);
+                shader->setBool("gtaoDebugView", gtao.debugView && gtao.enabled && gtaoRhi.IsValid());
+                shader->setVec2("gtaoViewportSize", glm::vec2(static_cast<float>(targetWidth), static_cast<float>(targetHeight)));
+                shader->setInt("gtaoTexture", static_cast<int>(ShaderBindings::MainPass::kGTAO));
+                shader->setBool("useSurfaceShadow", true);
+                shader->setBool("usePCSS", sunLight.usePCSS);
+                shader->setFloat("pcssLightSize", sunLight.shadowLightSize);
+                shader->setInt("surfaceShadowMap", static_cast<int>(ShaderBindings::MainPass::kSurfaceShadowCSM));
+                for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
+                    const std::string idxStr = std::to_string(c);
+                    shader->setMat4("surfaceShadowViewProjections[" + idxStr + "]", surfaceShadowMatrices[c]);
+                    shader->setFloat("surfaceShadowSplits[" + idxStr + "]", cascadeSplits[c]);
+                    shader->setFloat("surfaceShadowTexelSizes[" + idxStr + "]", surfaceShadowTexelSizes[c]);
+                    shader->setFloat("surfaceShadowDepthRanges[" + idxStr + "]", surfaceShadowDepthRanges[c]);
+                }
+                volumetric_cloud->BindAnalyticShadowUniforms(*shader, sunLight);
+
+                int activePointLights = 0;
+                for (const PointLight& pl : capturedPointLights) {
+                    if (!pl.enabled || pl.intensity <= 0.0f || activePointLights >= MAX_SPOT_LIGHTS) continue;
+                    const std::string idx = std::to_string(activePointLights);
+                    glm::vec3 corners[4];
+                    pl.GetCorners(corners);
+                    for (int k = 0; k < 4; ++k) {
+                        shader->setVec3("pointLightCorners[" + std::to_string(activePointLights * 4 + k) + "]", corners[k]);
+                    }
+                    const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
+                    const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
+                    shader->setVec3("pointLightPositions[" + idx + "]", pl.position);
+                    shader->setVec3("pointLightRights[" + idx + "]", glm::normalize(pl.right));
+                    shader->setVec3("pointLightUps[" + idx + "]", glm::normalize(pl.up));
+                    shader->setVec3("pointLightDirections[" + idx + "]", glm::normalize(pl.direction));
+                    shader->setVec3("pointLightBarnTan[" + idx + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
+                    shader->setVec3("pointLightColors[" + idx + "]", pl.color);
+                    shader->setFloat("pointLightIntensities[" + idx + "]", pl.intensity);
+                    shader->setFloat("pointLightRanges[" + idx + "]", pl.range);
+                    shader->setMat4("spotShadowViewProjections[" + idx + "]", spotShadowMatrices[activePointLights]);
+                    shader->setVec4("spotShadowParams[" + idx + "]", spotShadowParams[activePointLights]);
+                    ++activePointLights;
+                }
+                shader->setInt("pointLightCount", activePointLights);
+                shader->setBool("useSpotShadows", activePointLights > 0 && spotShadowRhi.IsValid());
+                shader->setInt("spotShadowMap", static_cast<int>(ShaderBindings::MainPass::kSpotShadowRaw));
+                shader->setInt("spotShadowCompare", static_cast<int>(ShaderBindings::MainPass::kSpotShadowCompare));
+                shader->setInt("penumbraLayer", penumbraLayer);
+            }
+
+            const rhi::TextureHandle boundSpotRhi = spotShadowRhi.IsValid() ? spotShadowRhi : m_dummySpotShadowDepth;
+            cmd.BindTexture(ShaderBindings::MainPass::kSpotShadowRaw, boundSpotRhi);
+            cmd.BindTexture(ShaderBindings::MainPass::kSpotShadowCompare, boundSpotRhi, m_spotCompareSampler);
+            cmd.BindTexture(ShaderBindings::MainPass::kSurfaceShadowCSM, surfaceCSMRhi);
+            cmd.BindTexture(ShaderBindings::MainPass::kGTAO, gtaoRhi);
+
+            terrain->Render(camera, ibl, *atmosphere, sunLight, aerialRhi);
+
+            testShader.use();
+            testShader.setMat4("view", camera.GetView());
+            testShader.setMat4("projection", camera.GetProjection());
+            testShader.setVec3("viewPos", camera.GetPosition());
+            testShader.setBool("outputLinear", true);
+
+            testShader.setBool("useDirectionalLight", true);
+            testShader.setVec3("sunDirection", sunDirection);
+            testShader.setVec3("light.intensity", sunLight.GetActiveRadiance());
+            testShader.setFloat("groundIntersectionAngle", sunLight.groundIntersectionAngle);
+
+            testShader.setMat3("environmentRotation", glm::mat3(1.0f));
+            ibl.Bind(testShader, sunLight);
+            testShader.setBool("useAerialPerspective", wantAerialPerspective && aerialRhi.IsValid());
+            testShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(static_cast<float>(targetWidth), static_cast<float>(targetHeight), 0.0f));
+            testShader.setFloat("aerialPerspectiveMaxDistance", atmosphere->parameters.aerialPerspectiveMaxDistance);
+            testShader.setFloat("aerialPerspectiveDistanceScale", atmosphere->parameters.objectAerialPerspectiveDistanceScale);
+            testShader.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere->parameters.aerialPerspectiveSize, 1));
+            testShader.setInt("aerialPerspectiveVolume", static_cast<int>(ShaderBindings::MainPass::kAerialPerspective));
+            if (wantAerialPerspective && aerialRhi.IsValid()) {
+                cmd.BindTexture(ShaderBindings::MainPass::kAerialPerspective, aerialRhi);
+            }
+
+            for (const auto& object : game_objects) {
+                if (object.get() == terrain->GetGameObject()) continue;
+                if (object->GetName() == "cloudVolume") continue;
+                object->Draw();
+            }
+            cmd.UnbindTexture(ShaderBindings::MainPass::kSpotShadowCompare);
+
+            if (penumbraLayer < 0) {
+                volumetric_cloud->RecordCloudDraw(camera, sunLight, *atmosphere, ibl, aerialRhi, true, true);
+            }
+        }
+    );
+
+    // =========================================================================
+    // Pass Group 7: Volumetric God Rays (Half-Res Offscreen + HDR Composite)
+    // =========================================================================
+    if (penumbraLayer < 0) {
+        volumetric_cloud->AddGodRayPasses(
+            graph,
+            camera,
+            sunLight,
+            rgSceneColorHDR,
+            rgSceneDepth,
+            rgCloudCSM,
+            hasCloudShadow,
+            rgTerrainShadow,
+            shadowViewProjection,
+            pointLights,
+            (activeSpotCount > 0 ? rgSpotShadow : rg::RGTextureHandle{}),
+            spotShadowMatrices.data(),
+            targetWidth,
+            targetHeight
+        );
+    }
+
+    // =========================================================================
+    // Pass Group 8: Post-Processing (TAA + 5-Mip Bloom + ACES/Reinhard Tonemap)
+    // =========================================================================
+    postProcess.AddPasses(
+        graph,
+        rgSceneColorHDR,
+        rgSceneDepth,
+        unjitteredProjection,
+        camera.GetView(),
+        camera.GetPosition(),
+        targetWidth,
+        targetHeight,
+        allowTAA,
+        explicitOutputTarget
+    );
+}
+
+void Scene::RenderSkyLight(Camera& camera, RenderProfiler& profiler, bool outputLinear) {
+    A3_PROFILE_PASS(profiler, "SkyLight");
+    atmosphere->RecordSkyDraw(camera, sunLight, outputLinear, false, {}, glm::mat4(1.0f), {}, false, nullptr, 1.0f, 0.0f);
     if (const LUT* transmittanceLUT = atmosphere->GetTransmittanceLUT()) {
         const SkyAtmosphereParams& atmosphereParameters = atmosphere->parameters;
         const float observerHeight = atmosphereParameters.cameraHeight + camera.GetPosition().y;
@@ -461,175 +742,17 @@ void Scene::Render(Camera& camera, RenderProfiler& profiler, Viewport& targetVie
             atmosphereParameters.atmosphereRadius
         );
     }
-    atmosphere->RenderAerialPerspectiveVolume(camera, sunLight);
-
-    // =========================================================================
-    // Pass Group 6: Main HDR Scene Pass (Sky -> Terrain -> PBR Objects -> Cloud)
-    // =========================================================================
-    {
-        rhi::ScopedDebugLabel mainLabel(cmd, "Scene/MainHDRPass");
-        // Depth is cleared fresh so the main pass renders cleanly with CompareOp::Less
-        rhi::RenderingInfo mainPassInfo = targetViewport.MakeRenderingInfo(rhi::LoadOp::Clear, rhi::LoadOp::Clear, true);
-        cmd.BeginRendering(mainPassInfo);
-
-        RenderSky(camera, profiler, true, true);
-
-        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
-        cmd.SetBlendState({ false });
-        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
-        cmd.SetColorWriteMask({ true, true, true, true });
-
-        for (Shader* shader : { &terrain->terrainShader, &testShader }) {
-            shader->use();
-            shader->setInt("frameIndex", frameIndex);
-            shader->setBool("useGTAO", gtao.enabled && gtaoTex.IsValid());
-            shader->setBool("useContactShadows", gtao.enableContactShadows && gtaoTex.IsValid() && sunDirection.y > 0.02f);
-            shader->setBool("gtaoMultiBounce", gtao.multiBounce);
-            shader->setBool("gtaoDebugView", gtao.debugView && gtao.enabled && gtaoTex.IsValid());
-            shader->setVec2("gtaoViewportSize", glm::vec2(float(vpWidth), float(vpHeight)));
-            shader->setInt("gtaoTexture", 17);
-            shader->setBool("useSurfaceShadow", true);
-            shader->setBool("usePCSS", sunLight.usePCSS);
-            shader->setFloat("pcssLightSize", sunLight.shadowLightSize);
-            shader->setInt("surfaceShadowMap", 13);
-            for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
-                const std::string idxStr = std::to_string(c);
-                shader->setMat4("surfaceShadowViewProjections[" + idxStr + "]", surfaceShadowMatrices[c]);
-                shader->setFloat("surfaceShadowSplits[" + idxStr + "]", cascadeSplits[c]);
-                shader->setFloat("surfaceShadowTexelSizes[" + idxStr + "]", surfaceShadowTexelSizes[c]);
-                shader->setFloat("surfaceShadowDepthRanges[" + idxStr + "]", surfaceShadowDepthRanges[c]);
-            }
-            volumetric_cloud->BindAnalyticShadowUniforms(*shader, sunLight);
-
-            int activePointLights = 0;
-            for (const PointLight& pl : pointLights) {
-                if (!pl.enabled || pl.intensity <= 0.0f || activePointLights >= MAX_SPOT_LIGHTS) continue;
-                const std::string idx = std::to_string(activePointLights);
-                glm::vec3 corners[4];
-                pl.GetCorners(corners);
-                for (int k = 0; k < 4; ++k) {
-                    shader->setVec3("pointLightCorners[" + std::to_string(activePointLights * 4 + k) + "]", corners[k]);
-                }
-                const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
-                const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
-                shader->setVec3("pointLightPositions[" + idx + "]", pl.position);
-                shader->setVec3("pointLightRights[" + idx + "]", glm::normalize(pl.right));
-                shader->setVec3("pointLightUps[" + idx + "]", glm::normalize(pl.up));
-                shader->setVec3("pointLightDirections[" + idx + "]", glm::normalize(pl.direction));
-                shader->setVec3("pointLightBarnTan[" + idx + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
-                shader->setVec3("pointLightColors[" + idx + "]", pl.color);
-                shader->setFloat("pointLightIntensities[" + idx + "]", pl.intensity);
-                shader->setFloat("pointLightRanges[" + idx + "]", pl.range);
-                shader->setMat4("spotShadowViewProjections[" + idx + "]", spotShadowMatrices[activePointLights]);
-                shader->setVec4("spotShadowParams[" + idx + "]", spotShadowParams[activePointLights]);
-                ++activePointLights;
-            }
-            shader->setInt("pointLightCount", activePointLights);
-            shader->setBool("useSpotShadows", activePointLights > 0 && m_spotShadowTexture.IsValid());
-            shader->setInt("spotShadowMap", 7);
-            shader->setInt("spotShadowCompare", 16);
-            shader->setInt("penumbraLayer", penumbraLayer);
-        }
-
-        cmd.BindTexture(7, m_spotShadowTexture);
-        cmd.BindTexture(16, m_spotShadowTexture, m_spotCompareSampler);
-        cmd.BindTexture(13, m_surfaceShadowTexture);
-        cmd.BindTexture(17, gtaoTex);
-
-        terrain->Render(camera, ibl, *atmosphere, sunLight, profiler);
-
-        testShader.use();
-        testShader.setMat4("view", camera.GetView());
-        testShader.setMat4("projection", camera.GetProjection());
-        testShader.setVec3("viewPos", camera.GetPosition());
-        testShader.setBool("outputLinear", true);
-
-        testShader.setBool("useDirectionalLight", true);
-        testShader.setVec3("sunDirection", sunDirection);
-        testShader.setVec3("light.intensity", sunLight.GetActiveRadiance());
-        testShader.setFloat("groundIntersectionAngle", sunLight.groundIntersectionAngle);
-
-        testShader.setMat3("environmentRotation", glm::mat3(1.0f));
-        ibl.Bind(testShader, sunLight);
-        testShader.setBool("useAerialPerspective", atmosphere->parameters.useAerialPerspective);
-        testShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(float(vpWidth), float(vpHeight), 0.0f));
-        testShader.setFloat("aerialPerspectiveMaxDistance", atmosphere->parameters.aerialPerspectiveMaxDistance);
-        testShader.setFloat("aerialPerspectiveDistanceScale", atmosphere->parameters.objectAerialPerspectiveDistanceScale);
-        testShader.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere->parameters.aerialPerspectiveSize, 1));
-        testShader.setInt("aerialPerspectiveVolume", 12);
-        atmosphere->BindAerialPerspectiveVolume(12);
-
-        for (const auto& object : game_objects) {
-            if (object.get() == terrain->GetGameObject()) continue;
-            if (object->GetName() == "cloudVolume") continue;
-            object->Draw();
-        }
-        cmd.UnbindTexture(16);
-
-        if (penumbraLayer < 0) {
-            RenderCloud(camera, profiler, true, true);
-        }
-
-        cmd.EndRendering();
-    }
-
-    if (penumbraLayer >= 0) return;
-
-    // =========================================================================
-    // Pass Group 7: Volumetric God Rays (Half-Res Offscreen + HDR Composite)
-    // =========================================================================
-    volumetric_cloud->RenderGodRays(
-        camera,
-        sunLight,
-        sceneDepthTex,
-        m_shadowTexture,
-        shadowViewProjection,
-        pointLights,
-        m_spotShadowTexture,
-        spotShadowMatrices,
-        profiler,
-        targetViewport.GetColorTexture(),
-        vpWidth,
-        vpHeight
-    );
-}
-
-void Scene::RenderSkyLight(Camera& camera, RenderProfiler& profiler, bool outputLinear) {
-    A3_PROFILE_PASS(profiler, "SkyLight");
-    RenderSky(camera, profiler, outputLinear, false);
-    RenderCloud(camera, profiler, false, outputLinear);
-}
-
-void Scene::RenderSky(Camera& camera, RenderProfiler& profiler, bool outputLinear, bool useSceneShadow) {
-    atmosphere->Render(camera, profiler, sunLight, outputLinear, useSceneShadow);
-    const SkyAtmosphereParams& atmosphereParameters = atmosphere->parameters;
-    if (const LUT* transmittanceLUT = atmosphere->GetTransmittanceLUT()) {
-        const float observerHeight = atmosphereParameters.cameraHeight + camera.GetPosition().y;
-        sunLight.UpdateColorFromTransmittanceLUT(
-            *transmittanceLUT,
-            observerHeight,
-            atmosphereParameters.planetRadius,
-            atmosphereParameters.atmosphereRadius
-        );
-    }
-}
-
-void Scene::RenderCloud(Camera& camera, RenderProfiler& profiler, bool useAerialPerspective, bool outputLinear) {
-    volumetric_cloud->Render(camera, profiler, sunLight, *atmosphere, ibl, useAerialPerspective, outputLinear);
+    volumetric_cloud->RecordCloudDraw(camera, sunLight, *atmosphere, ibl, {}, false, outputLinear);
 }
 
 void Scene::Unload() {
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
-        if (m_shadowTexture) device.DestroyTexture(m_shadowTexture);
-        if (m_surfaceShadowTexture) device.DestroyTexture(m_surfaceShadowTexture);
-        if (m_spotShadowTexture) device.DestroyTexture(m_spotShadowTexture);
         if (m_spotCompareSampler) device.DestroySampler(m_spotCompareSampler);
+        if (m_dummySpotShadowDepth) device.DestroyTexture(m_dummySpotShadowDepth);
     }
-    m_shadowTexture = {};
-    m_surfaceShadowTexture = {};
-    m_spotShadowTexture = {};
     m_spotCompareSampler = {};
+    m_dummySpotShadowDepth = {};
 
     gtao.Unload();
     ibl.Unload();

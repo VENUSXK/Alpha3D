@@ -5,7 +5,12 @@
 
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
+#include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
+
+namespace rg {
+class RenderGraph;
+}
 
 class Camera;
 class Editor;
@@ -84,33 +89,52 @@ struct VolumetricCloudParameters {
 class VolumetricCloud {
 public:
     void Load(Window& window, Scene& scene);
-    void RenderShadowMap(Camera& camera, const SunLight& sunLight, RenderProfiler& profiler);
-
-    void RenderGodRays(
-        Camera& camera,
-        const SunLight& sunLight,
-        rhi::TextureHandle sceneDepthTexture,
-        rhi::TextureHandle terrainShadowTexture,
-        const glm::mat4& terrainShadowViewProjection,
-        const std::vector<PointLight>& spotLights,
-        rhi::TextureHandle spotShadowTexture,
-        const glm::mat4* spotShadowMatrices,
-        RenderProfiler& profiler,
-        rhi::TextureHandle compositeTargetColor,
-        int targetWidth,
-        int targetHeight
-    );
-
-    void Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, const SkyAtmosphere& atmosphere, const IBL& ibl, bool useAerialPerspective, bool outputLinear);
     void Unload();
     void RenderEditor(Editor& editor);
     void MarkParametersDirty() {}
 
-    rhi::TextureHandle GetCloudShadowTextureHandle() const { return m_cloudShadowTexture; }
+    // Imports persistent 3D noise & weather maps into RenderGraph for tracking & debug preview
+    void ImportPersistentResources(rg::RenderGraph& graph);
 
-    const glm::mat4& GetCloudShadowViewProjection(int cascade) const { return cloudShadowViewProjections[cascade]; }
+    // Registers 2-cascade CloudCSM passes (auto-culled when castCloudShadow is disabled or sun is below horizon)
+    rg::RGTextureHandle AddShadowMapPasses(
+        rg::RenderGraph& graph,
+        Camera& camera,
+        const SunLight& sunLight,
+        bool& outCloudShadowActive
+    );
+
+    // Registers half-res GodRays integration + composite passes (auto-culled when enableGodRays is disabled)
+    void AddGodRayPasses(
+        rg::RenderGraph& graph,
+        Camera& camera,
+        const SunLight& sunLight,
+        rg::RGTextureHandle sceneColorHdr,
+        rg::RGTextureHandle sceneDepth,
+        rg::RGTextureHandle cloudShadow,
+        bool cloudShadowActive,
+        rg::RGTextureHandle terrainShadow,
+        const glm::mat4& terrainShadowViewProjection,
+        const std::vector<PointLight>& spotLights,
+        rg::RGTextureHandle spotShadow,
+        const glm::mat4* spotShadowMatrices,
+        uint32_t fullWidth,
+        uint32_t fullHeight
+    );
+
+    // Records the volumetric cloud cube draw inside an active rendering scope (MainHDRPass or IBL capture)
+    void RecordCloudDraw(
+        Camera& camera,
+        const SunLight& sunLight,
+        const SkyAtmosphere& atmosphere,
+        const IBL& ibl,
+        rhi::TextureHandle aerialPerspectiveTex,
+        bool useAerialPerspective,
+        bool outputLinear
+    );
+
+    const glm::mat4* GetCloudShadowViewProjections() const { return cloudShadowViewProjections; }
     float GetCloudShadowDepthRange() const { return cloudShadowDepthRange; }
-    bool IsCloudShadowActive() const { return parameters.castCloudShadow && m_cloudShadowTexture.IsValid() && cloudShadowValid; }
     void BindAnalyticShadowUniforms(Shader& shader, const SunLight& sunLight) const;
 
     void updateVolumeTransform(const glm::vec3& scale, const glm::vec3& translation);
@@ -138,21 +162,20 @@ private:
     GameObject* cloudVolume = nullptr;
     bool loaded = false;
 
+    // Persistent noise & weather assets
     rhi::TextureHandle m_lowFreqNoiseTex{};
     rhi::TextureHandle m_highFreqNoiseTex{};
     rhi::TextureHandle m_cloudMapTex{};
     rhi::TextureHandle m_heightTex{};
 
-    rhi::TextureHandle m_cloudShadowTexture{};
-    rhi::TextureViewHandle m_cloudShadowCascadeViews[2]{};
+    rg::RGTextureHandle m_rgLowFreqNoise{};
+    rg::RGTextureHandle m_rgCloudMap{};
+    rg::RGTextureHandle m_rgHeightLUT{};
+
     int cloudShadowSize = 512;
     glm::mat4 cloudShadowViewProjections[2] = { glm::mat4(1.0f), glm::mat4(1.0f) };
     float cloudShadowDepthRange = 1.0f;
-    bool cloudShadowValid = false;
 
-    rhi::TextureHandle m_godRayTexture{};
-    int godRayWidth = 0;
-    int godRayHeight = 0;
     int godRayFrameIndex = 0;
     int cloudFrameIndex = 0;
 

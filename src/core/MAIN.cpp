@@ -14,12 +14,12 @@
 #include "core/Editor.h"
 #include "core/Log.h"
 #include "core/Time.h"
-#include "core/Viewport.h"
 #include "core/Window.h"
 #include "renderer/Camera.h"
 #include "renderer/Capture.h"
 #include "renderer/PostProcess.h"
 #include "renderer/Texture.h"
+#include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIResources.h"
@@ -77,16 +77,17 @@ int main(int argc, char** argv)
 
         Camera camera(config.renderer.fov, window, glm::vec3(10.0f, 7.0f, 13.0f), glm::vec3(-11.7f, -5.3f, -14.5f), 0.0f);
         window.SetCamera(&camera);
-        Viewport hdrViewport;
-        hdrViewport.Init(static_cast<float>(config.window.width), static_cast<float>(config.window.height));
         PostProcess postProcess;
         Capture capture;
+        rg::RenderGraph renderGraph;
 
         if (headlessSuite) {
             cmd.Begin();
             const bool ok = RegressionSuite::RunCaptureSuite(captureSuiteDir, scene, camera, postProcess, profiler);
             cmd.End();
             device.Submit(cmd);
+
+            renderGraph.Shutdown();
             scene.Unload();
             profiler.Shutdown();
             exitCode = ok ? 0 : 1;
@@ -104,7 +105,10 @@ int main(int argc, char** argv)
                 camera.ProcessEditorInput(&window, !editor.Hover() && !editor.WantCaptureKeyboard());
 
                 if (framebufferWidth > 0 && framebufferHeight > 0) {
-                    A3_PROFILE_PASS(profiler, "Scene");
+                    if (capture.HasPendingRequest()) {
+                        capture.CaptureFrame(scene, camera, postProcess, profiler, framebufferWidth, framebufferHeight);
+                    }
+
                     camera.SetProjection(camera.GetFov(), static_cast<float>(framebufferWidth) / static_cast<float>(framebufferHeight));
                     const glm::mat4 unjitteredProjection = camera.GetProjection();
                     if (postProcess.enableTAA) {
@@ -115,46 +119,19 @@ int main(int argc, char** argv)
                         camera.SetProjection(jitteredProjection);
                     }
 
-                    hdrViewport.Resize(static_cast<float>(framebufferWidth), static_cast<float>(framebufferHeight));
-                    scene.Render(camera, profiler, hdrViewport);
-                    camera.SetProjection(unjitteredProjection);
-
-                    const rhi::TextureHandle resolvedHdrTexture = postProcess.ResolveTAA(
-                        hdrViewport.GetColorTexture(),
-                        hdrViewport.GetDepthTexture(),
-                        unjitteredProjection,
-                        camera.GetView(),
-                        camera.GetPosition(),
-                        framebufferWidth,
-                        framebufferHeight
-                    );
-
-                    if (capture.HasPendingRequest()) {
-                        capture.CaptureFrame(scene, camera, postProcess, profiler, framebufferWidth, framebufferHeight);
-                    }
-
-                    rhi::RenderingAttachmentDesc backbufferColor{};
-                    backbufferColor.loadOp = rhi::LoadOp::Clear;
-                    backbufferColor.storeOp = rhi::StoreOp::Store;
-                    backbufferColor.clearColor = { 0.0f, 0.0f, 0.0f, 1.0f };
-
-                    rhi::RenderingAttachmentDesc backbufferDepth{};
-                    backbufferDepth.loadOp = rhi::LoadOp::Clear;
-                    backbufferDepth.storeOp = rhi::StoreOp::DontCare;
-                    backbufferDepth.clearDepth = 1.0f;
-
-                    rhi::RenderingInfo swapchainTarget{};
-                    swapchainTarget.targetSwapchain = true;
-                    swapchainTarget.renderArea = {
-                        0, 0,
+                    renderGraph.BeginFrame();
+                    scene.BuildRenderGraph(
+                        renderGraph,
+                        camera,
+                        postProcess,
                         static_cast<uint32_t>(framebufferWidth),
-                        static_cast<uint32_t>(framebufferHeight)
-                    };
-                    swapchainTarget.colorAttachments = { backbufferColor };
-                    swapchainTarget.hasDepthAttachment = true;
-                    swapchainTarget.depthAttachment = backbufferDepth;
-
-                    postProcess.RenderToTarget(resolvedHdrTexture, swapchainTarget);
+                        static_cast<uint32_t>(framebufferHeight),
+                        /*allowTAA=*/true,
+                        unjitteredProjection
+                    );
+                    renderGraph.Compile();
+                    renderGraph.Execute(cmd, &profiler);
+                    camera.SetProjection(unjitteredProjection);
                 }
 
                 cmd.End();
@@ -184,6 +161,7 @@ int main(int argc, char** argv)
                 device.EndFrame();
             }
 
+            renderGraph.Shutdown();
             scene.Unload();
             profiler.Shutdown();
         }

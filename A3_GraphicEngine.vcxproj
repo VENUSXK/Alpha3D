@@ -110,6 +110,7 @@
     <ClInclude Include="include\renderer\Model.h" />
     <ClInclude Include="include\renderer\PostProcess.h" />
     <ClInclude Include="include\renderer\Shader.h" />
+    <ClInclude Include="include\renderer\ShaderBindings.h" />
     <ClInclude Include="include\rendergraph\RenderGraph.h" />
     <ClInclude Include="include\rendergraph\RenderGraphBuilder.h" />
     <ClInclude Include="include\rendergraph\RenderGraphTypes.h" />
