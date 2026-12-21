@@ -40,6 +40,7 @@
     <ClCompile Include="src\renderer\Texture.cpp" />
     <ClCompile Include="src\components\SkyAtmosphere.cpp" />
     <ClCompile Include="src\components\VolumetricCloud.cpp" />
+    <ClCompile Include="src\rendergraph\RenderGraph.cpp" />
     <ClCompile Include="src\rhi\opengl\GLCommandList.cpp" />
     <ClCompile Include="src\rhi\opengl\GLDevice.cpp" />
     <ClCompile Include="src\scene\GameObject.cpp" />
@@ -109,6 +110,9 @@
     <ClInclude Include="include\renderer\Model.h" />
     <ClInclude Include="include\renderer\PostProcess.h" />
     <ClInclude Include="include\renderer\Shader.h" />
+    <ClInclude Include="include\rendergraph\RenderGraph.h" />
+    <ClInclude Include="include\rendergraph\RenderGraphBuilder.h" />
+    <ClInclude Include="include\rendergraph\RenderGraphTypes.h" />
     <ClInclude Include="include\components\SunLight.h" />
     <ClInclude Include="include\renderer\Texture.h" />
     <ClInclude Include="include\components\SkyAtmosphere.h" />

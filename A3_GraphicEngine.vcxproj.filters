@@ -43,8 +43,14 @@
     <Filter Include="Headers\RHI">
       <UniqueIdentifier>{7b4f1f89-61e3-4449-9a0b-3e9d63f1e511}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Headers\RenderGraph">
+      <UniqueIdentifier>{d913218b-4a8e-48e0-9f43-6a18340e12d4}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source\RHI">
       <UniqueIdentifier>{c1f355c2-5023-49b8-9f1f-0c87c79850b2}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source\RenderGraph">
+      <UniqueIdentifier>{7c82a914-31be-4592-885d-229c0178ab42}</UniqueIdentifier>
     </Filter>
     <Filter Include="Source\Core">
       <UniqueIdentifier>{606214f8-cf63-48aa-948c-696f1d855621}</UniqueIdentifier>
@@ -146,6 +152,9 @@
     </ClCompile>
     <ClCompile Include="src\rhi\opengl\GLCommandList.cpp">
       <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rendergraph\RenderGraph.cpp">
+      <Filter>Source\RenderGraph</Filter>
     </ClCompile>
     <ClCompile Include="src\core\Log.cpp">
       <Filter>Source\Core</Filter>
@@ -333,6 +342,15 @@
     </ClInclude>
     <ClInclude Include="include\renderer\Shader.h">
       <Filter>Headers\Renderer</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rendergraph\RenderGraphTypes.h">
+      <Filter>Headers\RenderGraph</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rendergraph\RenderGraphBuilder.h">
+      <Filter>Headers\RenderGraph</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rendergraph\RenderGraph.h">
+      <Filter>Headers\RenderGraph</Filter>
     </ClInclude>
     <ClInclude Include="include\components\SunLight.h">
       <Filter>Headers\Components</Filter>
