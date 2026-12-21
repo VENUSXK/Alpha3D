@@ -44,6 +44,7 @@
     <ClCompile Include="src\rhi\opengl\GLDevice.cpp" />
     <ClCompile Include="src\scene\GameObject.cpp" />
     <ClCompile Include="src\scene\Scene.cpp" />
+    <ClCompile Include="src\utils\RegressionSuite.cpp" />
     <ClCompile Include="src\utils\RenderProfiler.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -119,6 +120,7 @@
     <ClInclude Include="src\rhi\opengl\GLCommandList.h" />
     <ClInclude Include="src\rhi\opengl\GLConversions.h" />
     <ClInclude Include="src\rhi\opengl\GLDevice.h" />
+    <ClInclude Include="include\utils\RegressionSuite.h" />
     <ClInclude Include="include\utils\RenderProfiler.h" />
     <ClInclude Include="include\utils\Transform.h" />
     <ClInclude Include="include\scene\GameObject.h" />

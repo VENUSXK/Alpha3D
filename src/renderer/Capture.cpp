@@ -128,8 +128,35 @@ bool Capture::CaptureFrame(Scene& scene, Camera& camera, PostProcess& postProces
     }
 
     camera.SetProjection(camera.GetFov(), static_cast<float>(width) / static_cast<float>(height));
-    scene.Render(camera, profiler, hdrViewport);
-    const rhi::TextureHandle hdrForTonemap = hdrViewport.GetColorTexture();
+    rhi::TextureHandle hdrForTonemap{};
+    if (includeTAA && postProcess.enableTAA) {
+        postProcess.ResetTAAHistory();
+        const glm::mat4 unjitteredProjection = camera.GetProjection();
+        const int framesToRun = std::max(taaFrames, 1);
+        for (int f = 0; f < framesToRun; ++f) {
+            glm::mat4 jitteredProjection = unjitteredProjection;
+            const glm::vec2 jitterNDC = postProcess.GetTAAJitterNDC(width, height);
+            jitteredProjection[2][0] += jitterNDC.x;
+            jitteredProjection[2][1] += jitterNDC.y;
+            camera.SetProjection(jitteredProjection);
+
+            scene.Render(camera, profiler, hdrViewport);
+
+            camera.SetProjection(unjitteredProjection);
+            hdrForTonemap = postProcess.ResolveTAA(
+                hdrViewport.GetColorTexture(),
+                hdrViewport.GetDepthTexture(),
+                unjitteredProjection,
+                camera.GetView(),
+                camera.GetPosition(),
+                width,
+                height
+            );
+        }
+    } else {
+        scene.Render(camera, profiler, hdrViewport);
+        hdrForTonemap = hdrViewport.GetColorTexture();
+    }
 
     rhi::RenderingAttachmentDesc colorAtt{};
     colorAtt.texture = m_outputTexture;

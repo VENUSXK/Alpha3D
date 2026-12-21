@@ -138,6 +138,9 @@
     <ClCompile Include="src\utils\RenderProfiler.cpp">
       <Filter>Source\Utils</Filter>
     </ClCompile>
+    <ClCompile Include="src\utils\RegressionSuite.cpp">
+      <Filter>Source\Utils</Filter>
+    </ClCompile>
     <ClCompile Include="src\rhi\opengl\GLDevice.cpp">
       <Filter>Source\RHI</Filter>
     </ClCompile>
@@ -350,6 +353,9 @@
       <Filter>Headers\Core</Filter>
     </ClInclude>
     <ClInclude Include="include\utils\RenderProfiler.h">
+      <Filter>Headers\Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="include\utils\RegressionSuite.h">
       <Filter>Headers\Utils</Filter>
     </ClInclude>
     <ClInclude Include="include\rhi\RHITypes.h">

@@ -15,6 +15,8 @@ public:
     int width = 1920;
     int height = 1080;
     bool showFrame = false;
+    bool includeTAA = false;
+    int taaFrames = 3;
     char outputDirectory[512] = "./captures/";
     char fileName[256] = "capture.png";
 

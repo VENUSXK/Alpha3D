@@ -45,6 +45,8 @@ public:
     const SkyAtmosphere& GetAtmosphere() const;
     VolumetricCloud& GetVolumetricCloud();
     const VolumetricCloud& GetVolumetricCloud() const;
+    GTAO& GetGTAO() { return gtao; }
+    const GTAO& GetGTAO() const { return gtao; }
 
     GameObject& AddGameObject(std::string name, Model* model, Shader* shader);
     void SetSelected(uint32_t id) { selected_id = id; }
