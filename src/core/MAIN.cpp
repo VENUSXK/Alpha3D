@@ -20,6 +20,7 @@
 #include "renderer/PostProcess.h"
 #include "renderer/Texture.h"
 #include "rendergraph/RenderGraph.h"
+#include "rendergraph/RenderGraphDebugPreview.h"
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIDevice.h"
 #include "rhi/RHIResources.h"
@@ -32,6 +33,8 @@ int main(int argc, char** argv)
     Log::Init();
 
     std::string captureSuiteDir;
+    bool dumpGraphFirstSteadyFrame = false;
+
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--compare-suite") == 0 && i + 2 < argc) {
             int maxDiff = 0;
@@ -40,6 +43,9 @@ int main(int argc, char** argv)
         }
         if (std::strcmp(argv[i], "--capture-suite") == 0 && i + 1 < argc) {
             captureSuiteDir = argv[++i];
+        }
+        if (std::strcmp(argv[i], "--dump-rg") == 0) {
+            dumpGraphFirstSteadyFrame = true;
         }
     }
 
@@ -80,6 +86,8 @@ int main(int argc, char** argv)
         PostProcess postProcess;
         Capture capture;
         rg::RenderGraph renderGraph;
+        rg::RenderGraphDebugPreview debugPreview;
+        rg::RGDebugPreviewState debugPreviewState;
 
         if (headlessSuite) {
             cmd.Begin();
@@ -87,11 +95,13 @@ int main(int argc, char** argv)
             cmd.End();
             device.Submit(cmd);
 
+            debugPreview.Shutdown();
             renderGraph.Shutdown();
             scene.Unload();
             profiler.Shutdown();
             exitCode = ok ? 0 : 1;
         } else {
+            uint32_t frameCounter = 0;
             while (!window.ShouldClose()) {
                 device.BeginFrame();
                 cmd.Begin();
@@ -129,9 +139,22 @@ int main(int argc, char** argv)
                         /*allowTAA=*/true,
                         unjitteredProjection
                     );
+                    debugPreview.AddPass(
+                        renderGraph,
+                        debugPreviewState,
+                        static_cast<uint32_t>(framebufferWidth),
+                        static_cast<uint32_t>(framebufferHeight)
+                    );
                     renderGraph.Compile();
+
+                    if (debugPreviewState.dumpGraphNextFrame || (dumpGraphFirstSteadyFrame && frameCounter == 1)) {
+                        renderGraph.DumpGraphToLog();
+                        debugPreviewState.dumpGraphNextFrame = false;
+                    }
+
                     renderGraph.Execute(cmd, &profiler);
                     camera.SetProjection(unjitteredProjection);
+                    ++frameCounter;
                 }
 
                 cmd.End();
@@ -140,9 +163,10 @@ int main(int argc, char** argv)
                 // Editor (ImGui renders on top of default backbuffer)
                 {
                     A3_PROFILE_PASS(profiler, "Editor UI");
-                    ImGui::SetNextWindowSize(ImVec2(520.0f, 720.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(520.0f, 760.0f), ImGuiCond_FirstUseEver);
                     if (ImGui::Begin("Editor")) {
                         editor.BeginPerformance(profiler);
+                        editor.BeginRenderGraph(renderGraph, debugPreviewState);
                         editor.BeginCamera(camera);
                         editor.BeginPostProcess(postProcess);
                         editor.BeginCapture(capture);
@@ -161,6 +185,7 @@ int main(int argc, char** argv)
                 device.EndFrame();
             }
 
+            debugPreview.Shutdown();
             renderGraph.Shutdown();
             scene.Unload();
             profiler.Shutdown();

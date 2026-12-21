@@ -19,6 +19,11 @@ class GTAO;
 struct PointLight;
 class Capture;
 
+namespace rg {
+class RenderGraph;
+struct RGDebugPreviewState;
+}
+
 class Editor {
 public:
 
@@ -43,6 +48,7 @@ public:
     void BeginGTAO(GTAO& gtao);
     void BeginPostProcess(PostProcess& postProcess);
     void BeginCapture(Capture& capture);
+    void BeginRenderGraph(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState);
     void BeginPerformance(RenderProfiler& profiler);
     bool HasPerformanceAffectingEdit() const;
 

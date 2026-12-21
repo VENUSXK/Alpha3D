@@ -36,6 +36,8 @@
 #include "components/Terrain.h"
 #include "renderer/Capture.h"
 #include "renderer/PostProcess.h"
+#include "rendergraph/RenderGraph.h"
+#include "rendergraph/RenderGraphDebugPreview.h"
 
 void Editor::Init(Window* window)
 {
@@ -587,5 +589,150 @@ void Editor::BeginHierarchy(Scene& scene) {
 		if (ImGui::Selectable(object->GetName().c_str(), object.get() == selected)) scene.SetSelected(object->GetID());
 		ImGui::PopID();
 	}
+	ImGui::PopID();
+}
+
+namespace {
+
+const char* TextureTypeLabel(rhi::TextureType type) {
+	switch (type) {
+		case rhi::TextureType::Tex2D:        return "2D";
+		case rhi::TextureType::Tex2DArray:   return "2DArray";
+		case rhi::TextureType::Tex3D:        return "3D";
+		case rhi::TextureType::TexCube:      return "Cube";
+		case rhi::TextureType::TexCubeArray: return "CubeArray";
+	}
+	return "2D";
+}
+
+const char* FormatLabel(rhi::Format fmt) {
+	switch (fmt) {
+		case rhi::Format::RGB8_UNORM:  return "RGB8";
+		case rhi::Format::RGBA8_UNORM: return "RGBA8";
+		case rhi::Format::RG16F:       return "RG16F";
+		case rhi::Format::RGB16F:      return "RGB16F";
+		case rhi::Format::RGBA16F:     return "RGBA16F";
+		case rhi::Format::RGBA32F:     return "RGBA32F";
+		case rhi::Format::D24_UNORM:   return "D24";
+		case rhi::Format::D32F:        return "D32F";
+		default:                       return "Unknown";
+	}
+}
+
+bool IsDepthPreviewFormat(rhi::Format fmt) {
+	return fmt == rhi::Format::D24_UNORM || fmt == rhi::Format::D32F;
+}
+
+} // namespace
+
+void Editor::BeginRenderGraph(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState) {
+	if (!ImGui::CollapsingHeader("RenderGraph & Debug Preview")) return;
+	ImGui::PushID("RenderGraph");
+
+	ImGui::Text("Passes: %u Executed / %u Total (%u Culled)  |  Transient Pool: %u",
+		graph.GetExecutedPassCount(),
+		graph.GetTotalPassCount(),
+		graph.GetCulledPassCount(),
+		graph.GetTransientPoolSize());
+
+	if (ImGui::Button("Dump DAG & Sync2 Barriers to Log", ImVec2(-FLT_MIN, 0.0f))) {
+		previewState.dumpGraphNextFrame = true;
+	}
+
+	ImGui::SeparatorText("RenderGraph Debug Preview");
+	const auto& debugTextures = graph.GetDebugTextures();
+	const rg::RGDebugTextureInfo* activeInfo = nullptr;
+	for (const auto& info : debugTextures) {
+		if (info.name == previewState.selectedTextureName) {
+			activeInfo = &info;
+			break;
+		}
+	}
+
+	const char* comboPreview = previewState.selectedTextureName.empty()
+		? "None (Main Output)"
+		: previewState.selectedTextureName.c_str();
+
+	if (ImGui::BeginCombo("Intermediate Texture", comboPreview)) {
+		if (ImGui::Selectable("None (Main Output)", previewState.selectedTextureName.empty())) {
+			previewState.selectedTextureName.clear();
+		}
+		for (const auto& info : debugTextures) {
+			char itemLabel[256];
+			if (info.depthOrLayers > 1) {
+				snprintf(itemLabel, sizeof(itemLabel), "%s  [%s %s %ux%ux%u%s]",
+					info.name.c_str(), TextureTypeLabel(info.type), FormatLabel(info.format),
+					info.width, info.height, info.depthOrLayers, info.imported ? " Imported" : "");
+			} else {
+				snprintf(itemLabel, sizeof(itemLabel), "%s  [%s %s %ux%u%s]",
+					info.name.c_str(), TextureTypeLabel(info.type), FormatLabel(info.format),
+					info.width, info.height, info.imported ? " Imported" : "");
+			}
+			const bool isSelected = (previewState.selectedTextureName == info.name);
+			if (ImGui::Selectable(itemLabel, isSelected)) {
+				previewState.selectedTextureName = info.name;
+				previewState.layerOrSlice = 0;
+				previewState.mipLevel = 0;
+			}
+			if (isSelected) ImGui::SetItemDefaultFocus();
+		}
+		ImGui::EndCombo();
+	}
+
+	if (!previewState.selectedTextureName.empty()) {
+		ImGui::Checkbox("Fullscreen Preview", &previewState.fullscreen);
+		if (!previewState.fullscreen) {
+			ImGui::SameLine();
+			ImGui::SetNextItemWidth(160.0f);
+			ImGui::SliderFloat("PiP Size", &previewState.pipScale, 0.20f, 0.75f, "%.2f");
+		}
+
+		if (activeInfo) {
+			const int maxSlices = (activeInfo->type == rhi::TextureType::TexCubeArray)
+				? std::max(static_cast<int>(activeInfo->depthOrLayers) / 6, 1)
+				: std::max(static_cast<int>(activeInfo->depthOrLayers), 1);
+			if (maxSlices > 1) {
+				ImGui::SliderInt("Layer / Slice", &previewState.layerOrSlice, 0, maxSlices - 1);
+			}
+			if (activeInfo->type == rhi::TextureType::TexCube || activeInfo->type == rhi::TextureType::TexCubeArray) {
+				ImGui::Combo("Cubemap Face", &previewState.cubeFace, "+X\0-X\0+Y\0-Y\0+Z\0-Z\0");
+			}
+			if (activeInfo->mipLevels > 1) {
+				ImGui::SliderInt("Mip Level", &previewState.mipLevel, 0, static_cast<int>(activeInfo->mipLevels) - 1);
+			}
+
+			if (IsDepthPreviewFormat(activeInfo->format)) {
+				ImGui::Checkbox("Contrast-Stretch Depth", &previewState.remapDepth);
+				if (previewState.remapDepth) {
+					ImGui::SliderFloat("Depth Contrast", &previewState.depthPower, 1.0f, 256.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+				}
+			} else {
+				ImGui::Combo("Channels", &previewState.channelMode, "Auto\0Red\0Green\0Blue\0Alpha\0");
+				ImGui::Checkbox("HDR Reinhard Preview", &previewState.tonemapHDR);
+				ImGui::SliderFloat("Preview Exposure", &previewState.exposure, -8.0f, 8.0f, "%.2f EV");
+			}
+		}
+	}
+
+	if (ImGui::TreeNode("Compiled Pass DAG & Derived Sync2 Barriers")) {
+		const auto& passStats = graph.GetPassStats();
+		for (size_t i = 0; i < passStats.size(); ++i) {
+			const rg::RGPassStats& ps = passStats[i];
+			if (ps.culled) {
+				ImGui::TextDisabled("[CULLED] %s", ps.name.c_str());
+			} else {
+				ImGui::BulletText("%s (%zu barriers)", ps.name.c_str(), ps.barriers.size());
+				if (!ps.barriers.empty() && ImGui::IsItemHovered()) {
+					ImGui::BeginTooltip();
+					for (const std::string& b : ps.barriers) {
+						ImGui::TextUnformatted(b.c_str());
+					}
+					ImGui::EndTooltip();
+				}
+			}
+		}
+		ImGui::TreePop();
+	}
+
 	ImGui::PopID();
 }

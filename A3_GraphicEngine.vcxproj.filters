@@ -156,6 +156,9 @@
     <ClCompile Include="src\rendergraph\RenderGraph.cpp">
       <Filter>Source\RenderGraph</Filter>
     </ClCompile>
+    <ClCompile Include="src\rendergraph\RenderGraphDebugPreview.cpp">
+      <Filter>Source\RenderGraph</Filter>
+    </ClCompile>
     <ClCompile Include="src\core\Log.cpp">
       <Filter>Source\Core</Filter>
     </ClCompile>
@@ -287,6 +290,9 @@
     <None Include="shaders\post_process\post_process.frag">
       <Filter>Shader</Filter>
     </None>
+    <None Include="shaders\post_process\rg_debug_preview.frag">
+      <Filter>Shader</Filter>
+    </None>
     <None Include="shaders\post_process\taa.frag">
       <Filter>Shader</Filter>
     </None>
@@ -353,6 +359,9 @@
       <Filter>Headers\RenderGraph</Filter>
     </ClInclude>
     <ClInclude Include="include\rendergraph\RenderGraph.h">
+      <Filter>Headers\RenderGraph</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rendergraph\RenderGraphDebugPreview.h">
       <Filter>Headers\RenderGraph</Filter>
     </ClInclude>
     <ClInclude Include="include\components\SunLight.h">
