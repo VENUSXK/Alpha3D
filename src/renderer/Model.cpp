@@ -153,7 +153,7 @@ Model Model::Terrain(const char* heightTexPath, float width, float depth, float 
 
     stbi_image_free(heights);
 
-    // Ã¿ËÄ¸öÏàÁÚ¶¥µã×é³ÉÁ½¸ö³¯ÉÏµÄÈı½ÇĞÎ¡£
+    // æ¯å››ä¸ªç›¸é‚»é¡¶ç‚¹ç»„æˆä¸¤ä¸ªæœä¸Šçš„ä¸‰è§’å½¢ã€‚
     for (int z = 0; z < rows - 1; ++z) {
         for (int x = 0; x < columns - 1; ++x) {
             unsigned int a = static_cast<unsigned int>(static_cast<size_t>(z) * columns + x);
@@ -163,7 +163,7 @@ Model Model::Terrain(const char* heightTexPath, float width, float depth, float 
         }
     }
 
-    // ÀÛ¼ÓÏàÁÚÈı½ÇĞÎµÄ·¨Ïß£¬µÃµ½Æ½»¬µØĞÎ¡£
+    // ç´¯åŠ ç›¸é‚»ä¸‰è§’å½¢çš„æ³•çº¿ï¼Œå¾—åˆ°å¹³æ»‘åœ°å½¢ã€‚
     for (size_t i = 0; i < indices.size(); i += 3) {
         Vertex& a = vertices[indices[i]];
         Vertex& b = vertices[indices[i + 1]];
@@ -175,7 +175,7 @@ Model Model::Terrain(const char* heightTexPath, float width, float depth, float 
         c.Normal += normal;
     }
 
-    // ¸ù¾İºáÏòµØĞÎ±ä»¯¼ÆËãÇĞÏß£¬²¢Ê¹Æä´¹Ö±ÓÚ·¨Ïß¡£
+    // æ ¹æ®æ¨ªå‘åœ°å½¢å˜åŒ–è®¡ç®—åˆ‡çº¿ï¼Œå¹¶ä½¿å…¶å‚ç›´äºæ³•çº¿ã€‚
     for (int z = 0; z < rows; ++z) {
         for (int x = 0; x < columns; ++x) {
             size_t row = static_cast<size_t>(z) * columns;
@@ -224,7 +224,7 @@ std::vector<Texture> Model::loadMaterialTextures(aiMaterial* mat, const aiScene*
     for (const auto& cached : textures_loaded) {
         if (std::strcmp(cached.GetTexName().C_Str(), name.C_Str()) == 0) {
             // Reuse pixels while preserving the requested material semantic.
-            textures.emplace_back(cached.GetId(), typeName, name);
+            textures.emplace_back(cached.GetHandle(), typeName, name);
             return textures;
         }
     }

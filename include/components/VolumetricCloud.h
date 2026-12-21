@@ -5,6 +5,7 @@
 
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
+#include "rhi/RHITypes.h"
 
 class Camera;
 class Editor;
@@ -84,26 +85,32 @@ class VolumetricCloud {
 public:
     void Load(Window& window, Scene& scene);
     void RenderShadowMap(Camera& camera, const SunLight& sunLight, RenderProfiler& profiler);
+
     void RenderGodRays(
         Camera& camera,
         const SunLight& sunLight,
-        unsigned int sceneDepthTexture,
-        unsigned int terrainShadowTexture,
+        rhi::TextureHandle sceneDepthTexture,
+        rhi::TextureHandle terrainShadowTexture,
         const glm::mat4& terrainShadowViewProjection,
         const std::vector<PointLight>& spotLights,
-        unsigned int spotShadowTexture,
+        rhi::TextureHandle spotShadowTexture,
         const glm::mat4* spotShadowMatrices,
-        RenderProfiler& profiler
+        RenderProfiler& profiler,
+        rhi::TextureHandle compositeTargetColor,
+        int targetWidth,
+        int targetHeight
     );
+
     void Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, const SkyAtmosphere& atmosphere, const IBL& ibl, bool useAerialPerspective, bool outputLinear);
     void Unload();
     void RenderEditor(Editor& editor);
     void MarkParametersDirty() {}
 
-    unsigned int GetCloudShadowTexture() const { return cloudShadowTexture; }
+    rhi::TextureHandle GetCloudShadowTextureHandle() const { return m_cloudShadowTexture; }
+
     const glm::mat4& GetCloudShadowViewProjection(int cascade) const { return cloudShadowViewProjections[cascade]; }
     float GetCloudShadowDepthRange() const { return cloudShadowDepthRange; }
-    bool IsCloudShadowActive() const { return parameters.castCloudShadow && cloudShadowTexture != 0 && cloudShadowValid; }
+    bool IsCloudShadowActive() const { return parameters.castCloudShadow && m_cloudShadowTexture.IsValid() && cloudShadowValid; }
     void BindAnalyticShadowUniforms(Shader& shader, const SunLight& sunLight) const;
 
     void updateVolumeTransform(const glm::vec3& scale, const glm::vec3& translation);
@@ -131,21 +138,19 @@ private:
     GameObject* cloudVolume = nullptr;
     bool loaded = false;
 
-    unsigned int lowFreqNoiseTex = 0;
-    unsigned int highFreqNoiseTex = 0;
-    unsigned int cloudMapTex = 0;
-    unsigned int heightTex = 0;
+    rhi::TextureHandle m_lowFreqNoiseTex{};
+    rhi::TextureHandle m_highFreqNoiseTex{};
+    rhi::TextureHandle m_cloudMapTex{};
+    rhi::TextureHandle m_heightTex{};
 
-    unsigned int cloudShadowFBO = 0;
-    unsigned int cloudShadowTexture = 0;
-    unsigned int shadowFullscreenVao = 0;
+    rhi::TextureHandle m_cloudShadowTexture{};
+    rhi::TextureViewHandle m_cloudShadowCascadeViews[2]{};
     int cloudShadowSize = 512;
     glm::mat4 cloudShadowViewProjections[2] = { glm::mat4(1.0f), glm::mat4(1.0f) };
     float cloudShadowDepthRange = 1.0f;
     bool cloudShadowValid = false;
 
-    unsigned int godRayFBO = 0;
-    unsigned int godRayTexture = 0;
+    rhi::TextureHandle m_godRayTexture{};
     int godRayWidth = 0;
     int godRayHeight = 0;
     int godRayFrameIndex = 0;

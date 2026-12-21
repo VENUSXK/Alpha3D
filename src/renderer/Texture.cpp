@@ -1,116 +1,270 @@
-// renderer/Texture.cpp
-#pragma once
-
 #include "renderer/Texture.h"
 
 #include <cstdio>
 #include <assimp/texture.h>
 
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
+#include "rhi/RHIResources.h"
 #include "stb_image.h"
 
+namespace {
+rhi::TextureHandle g_defaultBlack{};
+rhi::TextureHandle g_defaultWhite{};
+rhi::TextureHandle g_defaultNormal{};
+} // namespace
 
-Texture::Texture(aiString tex_name, const std::string& directory, const std::string& typeName, const aiTexture* embedded) {
-    const bool loaded = embedded ? LoadEmbedded(mId, *embedded)
-        : Load2D(mId, directory + '/' + tex_name.C_Str());
-    if (!loaded) {
-        mId = typeName == "normal" ? DefaultTextures::Normal() : DefaultTextures::White();
-        LOG_ERROR("Failed to load model texture '{}'", tex_name.C_Str());
-    }
-    this->mType = typeName;
-    this->mName = tex_name.C_Str();
+rhi::TextureHandle DefaultTextures::Black() {
+    if (!g_defaultBlack) g_defaultBlack = Create({ 0, 0, 0, 255 }, "DefaultTex_Black");
+    return g_defaultBlack;
 }
 
-bool Texture::LoadEmbedded(unsigned int& texture, const aiTexture& embedded) {
+rhi::TextureHandle DefaultTextures::White() {
+    if (!g_defaultWhite) g_defaultWhite = Create({ 255, 255, 255, 255 }, "DefaultTex_White");
+    return g_defaultWhite;
+}
+
+rhi::TextureHandle DefaultTextures::Normal() {
+    if (!g_defaultNormal) g_defaultNormal = Create({ 128, 128, 255, 255 }, "DefaultTex_Normal");
+    return g_defaultNormal;
+}
+
+void DefaultTextures::Shutdown() {
+    if (rhi::HasDevice()) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        if (g_defaultBlack) device.DestroyTexture(g_defaultBlack);
+        if (g_defaultWhite) device.DestroyTexture(g_defaultWhite);
+        if (g_defaultNormal) device.DestroyTexture(g_defaultNormal);
+    }
+    g_defaultBlack = {};
+    g_defaultWhite = {};
+    g_defaultNormal = {};
+}
+
+rhi::TextureHandle DefaultTextures::Create(std::array<unsigned char, 4> color, const char* debugName) {
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::TextureDesc desc{};
+    desc.type = rhi::TextureType::Tex2D;
+    desc.format = rhi::Format::RGBA8_UNORM;
+    desc.width = 1;
+    desc.height = 1;
+    desc.mipLevels = 1;
+    desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.addressU = rhi::AddressMode::Repeat;
+    desc.defaultSampler.addressV = rhi::AddressMode::Repeat;
+    desc.debugName = debugName;
+
+    rhi::TextureHandle handle = device.CreateTexture(desc);
+    device.UploadTextureData(handle, 0, 0, 0, 0, 1, 1, 1, rhi::PixelDataFormat::RGBA8_UBYTE, color.data());
+    return handle;
+}
+
+Texture::Texture(aiString texName, const std::string& directory, const std::string& typeName, const aiTexture* embedded) {
+    const bool loaded = embedded
+        ? LoadEmbedded(m_handle, *embedded, texName.C_Str())
+        : Load2DRHI(m_handle, directory + '/' + texName.C_Str(), rhi::AddressMode::Repeat, texName.C_Str());
+    if (!loaded) {
+        m_handle = typeName == "normal" ? DefaultTextures::Normal() : DefaultTextures::White();
+        LOG_ERROR("Failed to load model texture '{}'", texName.C_Str());
+    }
+    this->mType = typeName;
+    this->mName = texName.C_Str();
+}
+
+bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embedded, const char* debugName) {
     int width = static_cast<int>(embedded.mWidth);
     int height = static_cast<int>(embedded.mHeight);
     int channels = 0;
     unsigned char* decoded = nullptr;
     const void* pixels = embedded.pcData;
-    GLenum format = GL_BGRA;
+    rhi::PixelDataFormat uploadFormat = rhi::PixelDataFormat::BGRA8_UBYTE;
+
     if (embedded.mHeight == 0) {
         stbi_set_flip_vertically_on_load(false);
-        decoded = stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(embedded.pcData),
-            static_cast<int>(embedded.mWidth), &width, &height, &channels, STBI_rgb_alpha);
-        if (!decoded) return false;
+        decoded = stbi_load_from_memory(
+            reinterpret_cast<const stbi_uc*>(embedded.pcData),
+            static_cast<int>(embedded.mWidth),
+            &width,
+            &height,
+            &channels,
+            STBI_rgb_alpha
+        );
+        if (!decoded || width <= 0 || height <= 0) {
+            stbi_image_free(decoded);
+            return false;
+        }
         pixels = decoded;
-        format = GL_RGBA;
+        uploadFormat = rhi::PixelDataFormat::RGBA8_UBYTE;
     }
-    if (!texture) glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
+
+    rhi::RHIDevice& device = rhi::GetDevice();
+    if (outTexture) {
+        device.DestroyTexture(outTexture);
+        outTexture = {};
+    }
+
     // Color maps are converted from sRGB by the PBR shaders; data maps stay linear.
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, format, GL_UNSIGNED_BYTE, pixels);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    rhi::TextureDesc desc{};
+    desc.type = rhi::TextureType::Tex2D;
+    desc.format = rhi::Format::RGBA8_UNORM;
+    desc.width = static_cast<uint32_t>(width);
+    desc.height = static_cast<uint32_t>(height);
+    desc.mipLevels = 0; // Full mipmap pyramid
+    desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst | rhi::TextureUsage::TransferSrc;
+    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+    desc.defaultSampler.addressU = rhi::AddressMode::Repeat;
+    desc.defaultSampler.addressV = rhi::AddressMode::Repeat;
+    desc.debugName = debugName;
+
+    outTexture = device.CreateTexture(desc);
+    device.UploadTextureData(
+        outTexture,
+        0,
+        0, 0, 0,
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        1,
+        uploadFormat,
+        pixels
+    );
+    device.GenerateMipmaps(outTexture);
     stbi_image_free(decoded);
     return true;
 }
 
 Texture::Texture(const std::string& path) {
-
-    glGenTextures(1, &mId);
-    glBindTexture(GL_TEXTURE_2D, mId);
-
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    int nrChannels;
+    int nrChannels = 0;
     unsigned char* data = stbi_load(path.c_str(), &width, &height, &nrChannels, 0);
-    if (data) {
-        GLenum format = (nrChannels == 4) ? GL_RGBA : GL_RGB;
-        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
-        glGenerateMipmap(GL_TEXTURE_2D);
+    if (data && width > 0 && height > 0) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = (nrChannels == 4) ? rhi::Format::RGBA8_UNORM : rhi::Format::RGB8_UNORM;
+        desc.width = static_cast<uint32_t>(width);
+        desc.height = static_cast<uint32_t>(height);
+        desc.mipLevels = 0;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst | rhi::TextureUsage::TransferSrc;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.mipmapMode = rhi::MipmapMode::None;
+        desc.defaultSampler.addressU = rhi::AddressMode::Repeat;
+        desc.defaultSampler.addressV = rhi::AddressMode::Repeat;
+        desc.debugName = path.c_str();
+
+        m_handle = device.CreateTexture(desc);
+        device.UploadTextureData(
+            m_handle,
+            0,
+            0, 0, 0,
+            static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height),
+            1,
+            (nrChannels == 4) ? rhi::PixelDataFormat::RGBA8_UBYTE : rhi::PixelDataFormat::RGB8_UBYTE,
+            data
+        );
+        device.GenerateMipmaps(m_handle);
         LOG_INFO("Texture loaded: {}", path);
-    }
-    else {
+    } else {
+        m_handle = DefaultTextures::White();
         LOG_ERROR("Failed to load texture: {}", path);
     }
     stbi_image_free(data);
 }
 
-Texture::~Texture() {
-    //glDeleteTextures(1, &mId);
+void Texture::Bind(unsigned int slot) const {
+    if (!rhi::HasDevice()) return;
+    rhi::GetDevice().GetImmediateCommandList().BindTexture(slot, m_handle);
 }
 
-void Texture::Bind(unsigned int slot) {
-    glActiveTexture(GL_TEXTURE0 + slot);
-    glBindTexture(GL_TEXTURE_2D, mId);
-}
-
-bool Texture::Load2D(unsigned int& texture, const std::string& path, unsigned int internalFormat) {
+bool Texture::Load2DRHI(
+    rhi::TextureHandle& outTexture,
+    const std::string& path,
+    rhi::AddressMode wrapMode,
+    const char* debugName
+) {
     int width = 0;
     int height = 0;
     int channels = 0;
     unsigned char* data = stbi_load(path.c_str(), &width, &height, &channels, STBI_rgb_alpha);
-    if (!data) {
+    if (!data || width <= 0 || height <= 0) {
         LOG_ERROR("Failed to load texture: {}", path);
+        stbi_image_free(data);
         return false;
     }
 
-    if (!texture) glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    rhi::RHIDevice& device = rhi::GetDevice();
+    if (outTexture) {
+        device.DestroyTexture(outTexture);
+        outTexture = {};
+    }
+
+    rhi::TextureDesc desc{};
+    desc.type = rhi::TextureType::Tex2D;
+    desc.format = rhi::Format::RGBA8_UNORM;
+    desc.width = static_cast<uint32_t>(width);
+    desc.height = static_cast<uint32_t>(height);
+    desc.mipLevels = 0; // Full mipmap pyramid
+    desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst | rhi::TextureUsage::TransferSrc;
+    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+    desc.defaultSampler.addressU = wrapMode;
+    desc.defaultSampler.addressV = wrapMode;
+    desc.debugName = debugName ? debugName : path.c_str();
+
+    outTexture = device.CreateTexture(desc);
+    device.UploadTextureData(
+        outTexture,
+        0,
+        0, 0, 0,
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        1,
+        rhi::PixelDataFormat::RGBA8_UBYTE,
+        data
+    );
+    device.GenerateMipmaps(outTexture);
     stbi_image_free(data);
     return true;
 }
 
-bool Texture::Load3D(unsigned int& texture, unsigned int size, const std::string& pathTemplate) {
-    if (!texture) glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_3D, texture);
-    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, size, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+bool Texture::Load3DRHI(
+    rhi::TextureHandle& outTexture,
+    uint32_t size,
+    const std::string& pathTemplate,
+    const char* debugName
+) {
+    if (size == 0) return false;
 
-    for (unsigned int layer = 0; layer < size; ++layer) {
+    rhi::RHIDevice& device = rhi::GetDevice();
+    if (outTexture) {
+        device.DestroyTexture(outTexture);
+        outTexture = {};
+    }
+
+    rhi::TextureDesc desc{};
+    desc.type = rhi::TextureType::Tex3D;
+    desc.format = rhi::Format::RGBA8_UNORM;
+    desc.width = size;
+    desc.height = size;
+    desc.depthOrLayers = size;
+    desc.mipLevels = 0; // Full 3D mipmap pyramid
+    desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst | rhi::TextureUsage::TransferSrc;
+    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+    desc.defaultSampler.addressU = rhi::AddressMode::Repeat;
+    desc.defaultSampler.addressV = rhi::AddressMode::Repeat;
+    desc.defaultSampler.addressW = rhi::AddressMode::Repeat;
+    desc.debugName = debugName;
+
+    outTexture = device.CreateTexture(desc);
+
+    for (uint32_t layer = 0; layer < size; ++layer) {
         char path[512] = {};
         std::snprintf(path, sizeof(path), pathTemplate.c_str(), layer);
 
@@ -121,22 +275,22 @@ bool Texture::Load3D(unsigned int& texture, unsigned int size, const std::string
         if (!data || width != static_cast<int>(size) || height != static_cast<int>(size)) {
             LOG_ERROR("Failed to load 3D texture layer: {}", path);
             stbi_image_free(data);
-            glBindTexture(GL_TEXTURE_3D, 0);
-            glDeleteTextures(1, &texture);
-            texture = 0;
+            device.DestroyTexture(outTexture);
+            outTexture = {};
             return false;
         }
 
-        glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, layer, size, size, 1, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        device.UploadTextureData(
+            outTexture,
+            0,
+            0, 0, layer,
+            size, size, 1,
+            rhi::PixelDataFormat::RGBA8_UBYTE,
+            data
+        );
         stbi_image_free(data);
     }
 
-    glGenerateMipmap(GL_TEXTURE_3D);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
-    glBindTexture(GL_TEXTURE_3D, 0);
+    device.GenerateMipmaps(outTexture);
     return true;
 }

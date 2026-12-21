@@ -1,9 +1,11 @@
 #include "components/Terrain.h"
+
 #include "components/SkyAtmosphere.h"
-#include "core/opengl.h"
+#include "components/SunLight.h"
 #include "renderer/Camera.h"
 #include "renderer/IBL.h"
-#include "components/SunLight.h"
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
 #include "scene/GameObject.h"
 #include "scene/Scene.h"
 #include "utils/RenderProfiler.h"
@@ -29,10 +31,9 @@ void Terrain::Render(Camera& camera, const IBL& lighting, const SkyAtmosphere& a
     terrainShader.setVec3("light.intensity", sunLight.GetActiveRadiance());
     terrainShader.setFloat("groundIntersectionAngle", sunLight.groundIntersectionAngle);
 
-    GLint viewport[4] = {};
-    glGetIntegerv(GL_VIEWPORT, viewport);
+    const rhi::ViewportState vp = rhi::GetDevice().GetImmediateCommandList().GetViewport();
     terrainShader.setBool("useAerialPerspective", atmosphere.parameters.useAerialPerspective);
-    terrainShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(float(viewport[2]), float(viewport[3]), 0.0f));
+    terrainShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(vp.width, vp.height, 0.0f));
     terrainShader.setFloat("aerialPerspectiveMaxDistance", atmosphere.parameters.aerialPerspectiveMaxDistance);
     terrainShader.setFloat("aerialPerspectiveDistanceScale", atmosphere.parameters.objectAerialPerspectiveDistanceScale);
     terrainShader.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere.parameters.aerialPerspectiveSize, 1));
@@ -41,7 +42,6 @@ void Terrain::Render(Camera& camera, const IBL& lighting, const SkyAtmosphere& a
     atmosphere.BindAerialPerspectiveVolume(12);
     terrainObject->Draw();
 }
-
 
 void Terrain::Unload() {
     terrainObject = nullptr;

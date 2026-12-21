@@ -2,7 +2,11 @@
 
 #include <glm/glm.hpp>
 
-#include "renderer/Shader.h"
+#include "rhi/RHITypes.h"
+
+namespace rhi {
+struct RenderingInfo;
+}
 
 class PostProcess {
 public:
@@ -20,32 +24,36 @@ public:
     float bloomIntensity = 0.08f;
     float bloomFilterRadius = 0.005f;
 
+    PostProcess();
     ~PostProcess();
+
     glm::vec2 GetTAAJitterNDC(int width, int height) const;
-    unsigned int ResolveTAA(
-        unsigned int currentHdrTexture,
-        unsigned int sceneDepthTexture,
+
+    rhi::TextureHandle ResolveTAA(
+        rhi::TextureHandle currentHdrTexture,
+        rhi::TextureHandle sceneDepthTexture,
         const glm::mat4& unjitteredProjection,
         const glm::mat4& view,
         const glm::vec3& cameraPos,
         int width,
         int height
     );
+
     void ResetTAAHistory();
-    void Render(unsigned int hdrTexture);
+    void RenderToTarget(rhi::TextureHandle hdrTexture, const rhi::RenderingInfo& targetInfo);
 
 private:
     static constexpr int BLOOM_MIP_COUNT = 5;
-    unsigned int RenderBloom(unsigned int hdrTexture, int width, int height);
+    void EnsureShadersInitialized();
+    rhi::TextureHandle RenderBloom(rhi::TextureHandle hdrTexture, int width, int height);
+    void RecordTonemapDraw(rhi::TextureHandle hdrTexture, rhi::TextureHandle bloomTex);
 
-    unsigned int fullscreenVao = 0;
-    Shader shader{ "shaders/post_process/full_screen.vert", "shaders/post_process/post_process.frag" };
-    Shader taaShader{ "shaders/post_process/full_screen.vert", "shaders/post_process/taa.frag" };
-    Shader bloomDownsampleShader{ "shaders/post_process/full_screen.vert", "shaders/post_process/bloom_downsample.frag" };
-    Shader bloomUpsampleShader{ "shaders/post_process/full_screen.vert", "shaders/post_process/bloom_upsample.frag" };
+    rhi::ShaderHandle m_tonemapShader{};
+    rhi::ShaderHandle m_taaShader{};
+    rhi::ShaderHandle m_bloomDownsampleShader{};
+    rhi::ShaderHandle m_bloomUpsampleShader{};
 
-    unsigned int taaFBO = 0;
-    unsigned int taaHistory[2] = { 0, 0 };
+    rhi::TextureHandle m_taaHistory[2]{};
     int taaWriteIndex = 0;
     int taaFrameIndex = 0;
     int taaWidth = 0;
@@ -54,8 +62,7 @@ private:
     glm::mat4 prevViewProj = glm::mat4(1.0f);
     glm::vec3 prevCameraPos = glm::vec3(0.0f);
 
-    unsigned int bloomFBO = 0;
-    unsigned int bloomMips[BLOOM_MIP_COUNT] = {};
+    rhi::TextureHandle m_bloomMips[BLOOM_MIP_COUNT]{};
     glm::ivec2 bloomMipSizes[BLOOM_MIP_COUNT] = {};
     int bloomSourceWidth = 0;
     int bloomSourceHeight = 0;

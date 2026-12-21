@@ -1,238 +1,305 @@
 #include "renderer/IBL.h"
 
-#include <filesystem>
-#include <iostream>
+#include <algorithm>
+#include <cstddef>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
-#include "stb_image.h"
-#include "renderer/Camera.h"
-#include "renderer/Model.h"
-#include "renderer/Shader.h"
-#include "utils/RenderProfiler.h"
-#include "scene/Scene.h"
 #include "components/SkyAtmosphere.h"
 #include "components/SunLight.h"
+#include "renderer/Camera.h"
 #include "renderer/ltc_matrix.hpp"
+#include "renderer/Model.h"
+#include "renderer/Shader.h"
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
+#include "rhi/RHIResources.h"
+#include "scene/Scene.h"
+#include "utils/RenderProfiler.h"
 
-#include <algorithm>
-#include <vector>
+void IBL::EnsureQuadBuffer() {
+    if (m_quadVbo || !rhi::HasDevice()) return;
 
-#include "stb_image_write.h"
-
-static void RenderQuad_IBL()
-{
-    static unsigned int quadVAO = 0, quadVBO = 0;
-    if (quadVAO == 0)
-    {
-        float quadVertices[] = {
-            -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,
-            -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
-             1.0f,  1.0f, 0.0f, 1.0f, 1.0f,
-             1.0f, -1.0f, 0.0f, 1.0f, 0.0f,
-        };
-        glGenVertexArrays(1, &quadVAO);
-        glGenBuffers(1, &quadVBO);
-        glBindVertexArray(quadVAO);
-        glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-    }
-    glBindVertexArray(quadVAO);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
-}
-
-void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler)
-{
-    GLsizei captureSize = 1024;
-
-    // STAGE 1  CAPTURING SCENE TO CUBE_MAP
-    // initing FBOs
-    if (!captureFBO) glGenFramebuffers(1, &captureFBO);
-    if (!captureRBO) glGenRenderbuffers(1, &captureRBO);
-
-    
-
-    glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
-    glm::mat4 captureViews[] = {
-        glm::lookAt(glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0,-1, 0)),
-        glm::lookAt(glm::vec3(0), glm::vec3(-1, 0, 0), glm::vec3(0,-1, 0)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 1, 0), glm::vec3(0, 0, 1)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0,-1, 0), glm::vec3(0, 0,-1)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 0, 1), glm::vec3(0,-1, 0)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 0,-1), glm::vec3(0,-1, 0)),
+    static constexpr float quadVertices[] = {
+        -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 0.0f, 1.0f, 1.0f,
+         1.0f, -1.0f, 0.0f, 1.0f, 0.0f,
     };
 
-    // generating cubemap
-    if (!envCubemap) glGenTextures(1, &envCubemap);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, envCubemap);
-    for (unsigned int i = 0; i < 6; ++i) {
-        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGB16F, captureSize, captureSize, 0, GL_RGB, GL_FLOAT, nullptr);
-    }
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    rhi::BufferDesc bufDesc{};
+    bufDesc.size = sizeof(quadVertices);
+    bufDesc.usage = rhi::BufferUsage::Vertex;
+    bufDesc.memoryUsage = rhi::MemoryUsage::DeviceLocal;
+    bufDesc.initialData = quadVertices;
+    bufDesc.debugName = "IBL_QuadVBO";
+    m_quadVbo = rhi::GetDevice().CreateBuffer(bufDesc);
+}
 
-    // saving previous view settings
+void IBL::DrawFullscreenQuad() {
+    EnsureQuadBuffer();
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+
+    rhi::VertexInputDesc layout{};
+    layout.bindings.push_back({ 0, 5 * sizeof(float) });
+    layout.attributes.push_back({ 0, 0, rhi::VertexFormat::Float3, 0 });
+    layout.attributes.push_back({ 1, 0, rhi::VertexFormat::Float2, 3 * sizeof(float) });
+
+    cmd.SetVertexInput(layout);
+    cmd.BindVertexBuffer(0, m_quadVbo, 0);
+    cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleStrip);
+    cmd.Draw(4);
+    cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+    cmd.BindVertexBuffer(0, {});
+}
+
+void IBL::BakeBRDFLUT() {
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+
+    if (!brdfLUTTexture) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RG16F;
+        desc.width = 512;
+        desc.height = 512;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_BRDF_LUT";
+        brdfLUTTexture = device.CreateTexture(desc);
+    }
+
+    rhi::RenderingAttachmentDesc colorAtt{};
+    colorAtt.texture = brdfLUTTexture;
+    colorAtt.loadOp = rhi::LoadOp::Clear;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+
+    rhi::RenderingInfo renderInfo{};
+    renderInfo.renderArea = { 0, 0, 512, 512 };
+    renderInfo.colorAttachments = { colorAtt };
+
+    cmd.BeginRendering(renderInfo);
+    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetBlendState({ false });
+    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    brdf_integrate_shader.use();
+    DrawFullscreenQuad();
+    cmd.EndRendering();
+
+    cmd.Barrier({
+        brdfLUTTexture,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
+}
+
+void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
+    constexpr uint32_t captureSize = 1024;
+    constexpr uint32_t prefilterResolution = 1024;
+    constexpr uint32_t maxMipLevels = 5;
+
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "IBL/BakeEnvironment");
+
+    const glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    const glm::mat4 captureViews[] = {
+        glm::lookAt(glm::vec3(0), glm::vec3( 1, 0, 0), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3(-1, 0, 0), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 1, 0), glm::vec3(0, 0, 1)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0,-1, 0), glm::vec3(0, 0,-1)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 0, 1), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 0,-1), glm::vec3(0,-1, 0)),
+    };
+
+    if (envCubemap) device.DestroyTexture(envCubemap);
+    {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCube;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = captureSize;
+        desc.height = captureSize;
+        desc.mipLevels = 0; // Full mip chain for prefilter importance sampling
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.mipmapMode = rhi::MipmapMode::None;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_EnvCubemap";
+        envCubemap = device.CreateTexture(desc);
+    }
+
+    rhi::TextureDesc depthDesc{};
+    depthDesc.type = rhi::TextureType::Tex2D;
+    depthDesc.format = rhi::Format::D24_UNORM;
+    depthDesc.width = captureSize;
+    depthDesc.height = captureSize;
+    depthDesc.mipLevels = 1;
+    depthDesc.usage = rhi::TextureUsage::DepthStencilAttachment;
+    depthDesc.debugName = "IBL_CaptureDepth";
+    rhi::TextureHandle captureDepth = device.CreateTexture(depthDesc);
+
     Camera captureCamera = camera;
     captureCamera.SetPosition(glm::vec3(0.0f));
     captureCamera.SetProjection(captureProjection);
-    GLint previousDrawFBO = 0;
-    GLint previousReadFBO = 0;
-    GLint previousViewport[4];
 
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFBO);
-    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    scene.GetAtmosphere().RefreshLUTsIfDirty(scene.GetSunLight());
 
-    // binding frame buffer object and render buffer object
-    glBindFramebuffer(GL_FRAMEBUFFER, captureFBO);
-    glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, captureSize, captureSize);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, captureRBO);
+    for (uint32_t face = 0; face < 6; ++face) {
+        rhi::RenderingAttachmentDesc colorAtt{};
+        colorAtt.texture = envCubemap;
+        colorAtt.mipLevel = 0;
+        colorAtt.layerOrSlice = face;
+        colorAtt.bindLayer = true;
+        colorAtt.loadOp = rhi::LoadOp::Clear;
+        colorAtt.storeOp = rhi::StoreOp::Store;
 
-    // rendering frame to cube box
-    bool captureComplete = true;
-    glViewport(0, 0, captureSize, captureSize);
-    for (unsigned int face = 0; face < 6; ++face) {
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, envCubemap, 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        rhi::RenderingAttachmentDesc depthAtt{};
+        depthAtt.texture = captureDepth;
+        depthAtt.loadOp = rhi::LoadOp::Clear;
+        depthAtt.storeOp = rhi::StoreOp::DontCare;
+        depthAtt.clearDepth = 1.0f;
 
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            std::cerr << "IBL capture framebuffer incomplete\n";
-            captureComplete = false;
-            break;
-        }
+        rhi::RenderingInfo renderInfo{};
+        renderInfo.renderArea = { 0, 0, captureSize, captureSize };
+        renderInfo.colorAttachments = { colorAtt };
+        renderInfo.hasDepthAttachment = true;
+        renderInfo.depthAttachment = depthAtt;
 
         captureCamera.SetDirection(captureViews[face]);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        cmd.BeginRendering(renderInfo);
         scene.RenderSkyLight(captureCamera, profiler, true);
+        cmd.EndRendering();
     }
 
-    // generarte mip maps
-    if (captureComplete) {
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, envCubemap);
-        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
-        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    device.DestroyTexture(captureDepth);
+
+    cmd.GenerateMipmaps(envCubemap);
+    {
+        rhi::SamplerDesc mipSampler{};
+        mipSampler.minFilter = rhi::FilterMode::Linear;
+        mipSampler.magFilter = rhi::FilterMode::Linear;
+        mipSampler.mipmapMode = rhi::MipmapMode::Linear;
+        mipSampler.addressU = rhi::AddressMode::ClampToEdge;
+        mipSampler.addressV = rhi::AddressMode::ClampToEdge;
+        mipSampler.addressW = rhi::AddressMode::ClampToEdge;
+        device.UpdateTextureSampler(envCubemap, mipSampler);
     }
 
-    // recovering viewports and FBO
-    if (!captureComplete) {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFBO);
-        glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-        return;
+    // Stage 2: Irradiance Cubemap
+    if (irradianceMap) device.DestroyTexture(irradianceMap);
+    {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCube;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = 32;
+        desc.height = 32;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_IrradianceCubemap";
+        irradianceMap = device.CreateTexture(desc);
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, captureFBO);
-    glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, captureSize, captureSize);
-
-
-    // STAGE 2  GENERATING IRRADIANCE MAPS
-    // generating irradiance map
-    if (!irradianceMap) glGenTextures(1, &irradianceMap);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, irradianceMap);
-    for (unsigned int i = 0; i < 6; ++i) {
-        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGB16F, 32, 32, 0, GL_RGB, GL_FLOAT, nullptr);
-    }
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 32, 32);
+    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetBlendState({ false });
+    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
 
     irradiance_shader.use();
     irradiance_shader.setInt("environmentMap", 0);
     irradiance_shader.setMat4("projection", captureProjection);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, envCubemap);
+    cmd.BindTexture(0, envCubemap);
 
-    glViewport(0, 0, 32, 32);
-    for (unsigned int i = 0; i < 6; ++i) {
-        irradiance_shader.setMat4("view", captureViews[i]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, irradianceMap, 0);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (uint32_t face = 0; face < 6; ++face) {
+        rhi::RenderingAttachmentDesc colorAtt{};
+        colorAtt.texture = irradianceMap;
+        colorAtt.mipLevel = 0;
+        colorAtt.layerOrSlice = face;
+        colorAtt.bindLayer = true;
+        colorAtt.loadOp = rhi::LoadOp::Clear;
+        colorAtt.storeOp = rhi::StoreOp::Store;
+
+        rhi::RenderingInfo renderInfo{};
+        renderInfo.renderArea = { 0, 0, 32, 32 };
+        renderInfo.colorAttachments = { colorAtt };
+
+        cmd.BeginRendering(renderInfo);
+        irradiance_shader.setMat4("view", captureViews[face]);
         cubeModel.Draw(irradiance_shader);
+        cmd.EndRendering();
     }
 
-    // ------------------ Prefilter map ------------------
-    
-    const int prefilter_resolution = 1024;
-    const int maxMipLevels = 5;
-
-    if (!prefilterMap) glGenTextures(1, &prefilterMap);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, prefilterMap);
-    for (unsigned int i = 0; i < 6; ++i)
-        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGB16F, prefilter_resolution, prefilter_resolution, 0, GL_RGB, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+    // Stage 3: Prefilter Cubemap
+    if (prefilterMap) device.DestroyTexture(prefilterMap);
+    {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCube;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = prefilterResolution;
+        desc.height = prefilterResolution;
+        desc.mipLevels = maxMipLevels;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_PrefilterCubemap";
+        prefilterMap = device.CreateTexture(desc);
+    }
 
     prefilter_shader.use();
     prefilter_shader.setInt("environmentMap", 0);
     prefilter_shader.setMat4("projection", captureProjection);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, envCubemap);
+    cmd.BindTexture(0, envCubemap);
 
-    for (int mip = 0; mip < maxMipLevels; ++mip) {
-        const int mipSize = (unsigned int)(prefilter_resolution >> mip);
-        glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, mipSize, mipSize);
-        glViewport(0, 0, mipSize, mipSize);
-
+    for (uint32_t mip = 0; mip < maxMipLevels; ++mip) {
+        const uint32_t mipSize = prefilterResolution >> mip;
         const float roughness = static_cast<float>(mip) / static_cast<float>(maxMipLevels - 1);
         prefilter_shader.setFloat("roughness", roughness);
-        for (unsigned int i = 0; i < 6; ++i) {
-            prefilter_shader.setMat4("view", captureViews[i]);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, prefilterMap, mip);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        for (uint32_t face = 0; face < 6; ++face) {
+            rhi::RenderingAttachmentDesc colorAtt{};
+            colorAtt.texture = prefilterMap;
+            colorAtt.mipLevel = mip;
+            colorAtt.layerOrSlice = face;
+            colorAtt.bindLayer = true;
+            colorAtt.loadOp = rhi::LoadOp::Clear;
+            colorAtt.storeOp = rhi::StoreOp::Store;
+
+            rhi::RenderingInfo renderInfo{};
+            renderInfo.renderArea = { 0, 0, mipSize, mipSize };
+            renderInfo.colorAttachments = { colorAtt };
+
+            cmd.BeginRendering(renderInfo);
+            prefilter_shader.setMat4("view", captureViews[face]);
             cubeModel.Draw(prefilter_shader);
+            cmd.EndRendering();
         }
     }
 
-
-    // ------------------ BRDF LUT ------------------
-    if (!brdfLUTTexture) glGenTextures(1, &brdfLUTTexture);
-    glBindTexture(GL_TEXTURE_2D, brdfLUTTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, 512, 512, 0, GL_RG, GL_FLOAT, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 512, 512);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, brdfLUTTexture, 0);
-    glViewport(0, 0, 512, 512);
-    brdf_integrate_shader.use();
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    RenderQuad_IBL();
-
-    // recovering FBO
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFBO);
-    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+    // Stage 4: BRDF LUT
+    BakeBRDFLUT();
 
     dirty = false;
 }
 
-void IBL::Bind(Shader& shader, const SunLight& sunLight) const
-{
+void IBL::Bind(Shader& shader, const SunLight& sunLight) const {
     shader.use();
 
     const float invRefIntensity = 1.0f / glm::max(bakedSkyReferenceIntensity, 0.001f);
@@ -257,25 +324,22 @@ void IBL::Bind(Shader& shader, const SunLight& sunLight) const
     const float moonHorizonFade = sunLight.enableMoon ? glm::smoothstep(-6.0f, -2.0f, sunLight.moonLatitude) : 0.0f;
     const glm::vec3 moonIblScale = sunLight.moonBaseColor * (sunLight.moonIntensity * invRefIntensity * moonHorizonFade);
 
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+
     shader.setInt("skyIrradianceArray", 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, skyIrradianceArray);
+    cmd.BindTexture(0, skyIrradianceArray);
 
     shader.setInt("skyPrefilterArray", 1);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, skyPrefilterArray);
+    cmd.BindTexture(1, skyPrefilterArray);
 
     shader.setInt("brdfLUT", 2);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, brdfLUTTexture);
+    cmd.BindTexture(2, brdfLUTTexture);
 
     shader.setInt("ltc1", 8);
-    glActiveTexture(GL_TEXTURE8);
-    glBindTexture(GL_TEXTURE_2D, ltc1Texture);
+    cmd.BindTexture(8, ltc1Texture);
 
     shader.setInt("ltc2", 9);
-    glActiveTexture(GL_TEXTURE9);
-    glBindTexture(GL_TEXTURE_2D, ltc2Texture);
+    cmd.BindTexture(9, ltc2Texture);
 
     shader.setFloat("skyIblSlice0", skySlice0);
     shader.setFloat("skyIblSlice1", skySlice1);
@@ -290,14 +354,12 @@ void IBL::Bind(Shader& shader, const SunLight& sunLight) const
     shader.setVec3("moonIblScale", moonIblScale);
 }
 
-float IBL::SliceToLatitude(int sliceIndex)
-{
+float IBL::SliceToLatitude(int sliceIndex) {
     const float u = static_cast<float>(std::clamp(sliceIndex, 0, SKY_IBL_SLICES - 1)) / static_cast<float>(SKY_IBL_SLICES - 1);
     return SKY_IBL_MIN_LATITUDE + (SKY_IBL_MAX_LATITUDE - SKY_IBL_MIN_LATITUDE) * (u * u);
 }
 
-float IBL::LatitudeToSlice(float latitude)
-{
+float IBL::LatitudeToSlice(float latitude) {
     const float norm = glm::clamp(
         (latitude - SKY_IBL_MIN_LATITUDE) / (SKY_IBL_MAX_LATITUDE - SKY_IBL_MIN_LATITUDE),
         0.0f, 1.0f
@@ -305,97 +367,95 @@ float IBL::LatitudeToSlice(float latitude)
     return glm::sqrt(norm) * static_cast<float>(SKY_IBL_SLICES - 1);
 }
 
-void IBL::BindSkyIrradianceArray(unsigned int slot) const
-{
-    glActiveTexture(GL_TEXTURE0 + slot);
-    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, skyIrradianceArray);
+void IBL::BindSkyIrradianceArray(unsigned int slot) const {
+    if (!rhi::HasDevice()) return;
+    rhi::GetDevice().GetImmediateCommandList().BindTexture(slot, skyIrradianceArray);
 }
 
-void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler)
-{
+void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler) {
     A3_PROFILE_PASS(profiler, "One-time/Sky Atmosphere IBL Table");
 
-    const GLsizei skyCaptureSize = 128;
-    const GLsizei irradianceSize = 32;
-    const GLsizei prefilterSize = 128;
-    const int maxMipLevels = 5;
+    constexpr uint32_t skyCaptureSize = 128;
+    constexpr uint32_t irradianceSize = 32;
+    constexpr uint32_t prefilterSize = 128;
+    constexpr uint32_t maxMipLevels = 5;
 
-    if (!captureFBO) glGenFramebuffers(1, &captureFBO);
-    if (!captureRBO) glGenRenderbuffers(1, &captureRBO);
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "IBL/SkyAtmosphereTable");
 
-    unsigned int tempSkyCubemap = 0;
-    glGenTextures(1, &tempSkyCubemap);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, tempSkyCubemap);
-    for (unsigned int i = 0; i < 6; ++i) {
-        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGB16F, skyCaptureSize, skyCaptureSize, 0, GL_RGB, GL_FLOAT, nullptr);
+    rhi::TextureDesc tempCubeDesc{};
+    tempCubeDesc.type = rhi::TextureType::TexCube;
+    tempCubeDesc.format = rhi::Format::RGB16F;
+    tempCubeDesc.width = skyCaptureSize;
+    tempCubeDesc.height = skyCaptureSize;
+    tempCubeDesc.mipLevels = 0; // Full mip chain for prefilter importance sampling
+    tempCubeDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+    tempCubeDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    tempCubeDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    tempCubeDesc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+    tempCubeDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+    tempCubeDesc.debugName = "IBL_TempSkyCubemap";
+    rhi::TextureHandle tempSkyCubemap = device.CreateTexture(tempCubeDesc);
+
+    if (!skyIrradianceArray) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCubeArray;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = irradianceSize;
+        desc.height = irradianceSize;
+        desc.depthOrLayers = 6 * SKY_IBL_SLICES;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_SkyIrradianceArray";
+        skyIrradianceArray = device.CreateTexture(desc);
     }
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
-    if (!skyIrradianceArray) glGenTextures(1, &skyIrradianceArray);
-    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, skyIrradianceArray);
-    glTexImage3D(
-        GL_TEXTURE_CUBE_MAP_ARRAY, 0, GL_RGB16F,
-        irradianceSize, irradianceSize, 6 * SKY_IBL_SLICES,
-        0, GL_RGB, GL_FLOAT, nullptr
-    );
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    if (!skyPrefilterArray) glGenTextures(1, &skyPrefilterArray);
-    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, skyPrefilterArray);
-    for (int mip = 0; mip < maxMipLevels; ++mip) {
-        const GLsizei mipSize = prefilterSize >> mip;
-        glTexImage3D(
-            GL_TEXTURE_CUBE_MAP_ARRAY, mip, GL_RGB16F,
-            mipSize, mipSize, 6 * SKY_IBL_SLICES,
-            0, GL_RGB, GL_FLOAT, nullptr
-        );
+    if (!skyPrefilterArray) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCubeArray;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = prefilterSize;
+        desc.height = prefilterSize;
+        desc.depthOrLayers = 6 * SKY_IBL_SLICES;
+        desc.mipLevels = maxMipLevels;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.mipmapMode = rhi::MipmapMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressW = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_SkyPrefilterArray";
+        skyPrefilterArray = device.CreateTexture(desc);
     }
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAX_LEVEL, maxMipLevels - 1);
 
     const glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
     const glm::mat4 captureViews[] = {
-        glm::lookAt(glm::vec3(0), glm::vec3(1, 0, 0), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 1, 0, 0), glm::vec3(0,-1, 0)),
         glm::lookAt(glm::vec3(0), glm::vec3(-1, 0, 0), glm::vec3(0,-1, 0)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 1, 0), glm::vec3(0, 0, 1)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0,-1, 0), glm::vec3(0, 0,-1)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 0, 1), glm::vec3(0,-1, 0)),
-        glm::lookAt(glm::vec3(0), glm::vec3(0, 0,-1), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 1, 0), glm::vec3(0, 0, 1)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0,-1, 0), glm::vec3(0, 0,-1)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 0, 1), glm::vec3(0,-1, 0)),
+        glm::lookAt(glm::vec3(0), glm::vec3( 0, 0,-1), glm::vec3(0,-1, 0)),
     };
 
     Camera captureCamera = camera;
     captureCamera.SetPosition(glm::vec3(0.0f));
     captureCamera.SetProjection(captureProjection);
 
-    GLint previousDrawFBO = 0, previousReadFBO = 0, previousViewport[4] = {};
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFBO);
-    glGetIntegerv(GL_VIEWPORT, previousViewport);
-    const GLboolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
-    const GLboolean previousBlend = glIsEnabled(GL_BLEND);
-    GLboolean previousDepthWrite = GL_TRUE;
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthWrite);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, captureFBO);
-    glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, captureRBO);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glDisable(GL_BLEND);
+    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetBlendState({ false });
+    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    cmd.SetColorWriteMask({ true, true, true, true });
+    cmd.SetScissor(false);
 
     SunLight tempSun;
     tempSun.enableMoon = false;
@@ -408,128 +468,156 @@ void IBL::RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& re
         tempSun.latitude = SliceToLatitude(slice);
         tempSun.UpdateDirection();
         atmosphere.MarkParametersDirty();
+        atmosphere.RefreshLUTsIfDirty(tempSun);
 
         // 1) Render pure sky-atmosphere into temp cubemap
-        glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, skyCaptureSize, skyCaptureSize);
-        glViewport(0, 0, skyCaptureSize, skyCaptureSize);
-        for (unsigned int face = 0; face < 6; ++face) {
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, tempSkyCubemap, 0);
+        for (uint32_t face = 0; face < 6; ++face) {
+            rhi::RenderingAttachmentDesc colorAtt{};
+            colorAtt.texture = tempSkyCubemap;
+            colorAtt.mipLevel = 0;
+            colorAtt.layerOrSlice = face;
+            colorAtt.bindLayer = true;
+            colorAtt.loadOp = rhi::LoadOp::Clear;
+            colorAtt.storeOp = rhi::StoreOp::Store;
+
+            rhi::RenderingInfo renderInfo{};
+            renderInfo.renderArea = { 0, 0, skyCaptureSize, skyCaptureSize };
+            renderInfo.colorAttachments = { colorAtt };
+
             captureCamera.SetDirection(captureViews[face]);
-            glClear(GL_COLOR_BUFFER_BIT);
+            cmd.BeginRendering(renderInfo);
             atmosphere.Render(captureCamera, profiler, tempSun, true, false);
+            cmd.EndRendering();
         }
 
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, tempSkyCubemap);
-        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+        cmd.GenerateMipmaps(tempSkyCubemap);
 
         // 2) Convolve into skyIrradianceArray layer (slice * 6 + face)
-        glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, irradianceSize, irradianceSize);
-        glViewport(0, 0, irradianceSize, irradianceSize);
-
         irradiance_shader.use();
         irradiance_shader.setInt("environmentMap", 0);
         irradiance_shader.setMat4("projection", captureProjection);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, tempSkyCubemap);
+        cmd.BindTexture(0, tempSkyCubemap);
 
-        for (unsigned int face = 0; face < 6; ++face) {
+        for (uint32_t face = 0; face < 6; ++face) {
+            rhi::RenderingAttachmentDesc colorAtt{};
+            colorAtt.texture = skyIrradianceArray;
+            colorAtt.mipLevel = 0;
+            colorAtt.layerOrSlice = static_cast<uint32_t>(slice * 6) + face;
+            colorAtt.bindLayer = true;
+            colorAtt.loadOp = rhi::LoadOp::Clear;
+            colorAtt.storeOp = rhi::StoreOp::Store;
+
+            rhi::RenderingInfo renderInfo{};
+            renderInfo.renderArea = { 0, 0, irradianceSize, irradianceSize };
+            renderInfo.colorAttachments = { colorAtt };
+
+            cmd.BeginRendering(renderInfo);
             irradiance_shader.setMat4("view", captureViews[face]);
-            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, skyIrradianceArray, 0, slice * 6 + static_cast<int>(face));
-            glClear(GL_COLOR_BUFFER_BIT);
             cubeModel.Draw(irradiance_shader);
+            cmd.EndRendering();
         }
 
         // 3) Convolve specular prefilter into skyPrefilterArray
         prefilter_shader.use();
         prefilter_shader.setInt("environmentMap", 0);
         prefilter_shader.setMat4("projection", captureProjection);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_CUBE_MAP, tempSkyCubemap);
+        cmd.BindTexture(0, tempSkyCubemap);
 
-        for (int mip = 0; mip < maxMipLevels; ++mip) {
-            const GLsizei mipSize = prefilterSize >> mip;
-            glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, mipSize, mipSize);
-            glViewport(0, 0, mipSize, mipSize);
-
+        for (uint32_t mip = 0; mip < maxMipLevels; ++mip) {
+            const uint32_t mipSize = prefilterSize >> mip;
             const float roughness = static_cast<float>(mip) / static_cast<float>(maxMipLevels - 1);
             prefilter_shader.setFloat("roughness", roughness);
-            for (unsigned int face = 0; face < 6; ++face) {
+            for (uint32_t face = 0; face < 6; ++face) {
+                rhi::RenderingAttachmentDesc colorAtt{};
+                colorAtt.texture = skyPrefilterArray;
+                colorAtt.mipLevel = mip;
+                colorAtt.layerOrSlice = static_cast<uint32_t>(slice * 6) + face;
+                colorAtt.bindLayer = true;
+                colorAtt.loadOp = rhi::LoadOp::Clear;
+                colorAtt.storeOp = rhi::StoreOp::Store;
+
+                rhi::RenderingInfo renderInfo{};
+                renderInfo.renderArea = { 0, 0, mipSize, mipSize };
+                renderInfo.colorAttachments = { colorAtt };
+
+                cmd.BeginRendering(renderInfo);
                 prefilter_shader.setMat4("view", captureViews[face]);
-                glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, skyPrefilterArray, mip, slice * 6 + static_cast<int>(face));
-                glClear(GL_COLOR_BUFFER_BIT);
                 cubeModel.Draw(prefilter_shader);
+                cmd.EndRendering();
             }
         }
     }
 
     // 4) Generate BRDF LUT once if needed
     if (!brdfLUTTexture) {
-        glGenTextures(1, &brdfLUTTexture);
-        glBindTexture(GL_TEXTURE_2D, brdfLUTTexture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, 512, 512, 0, GL_RG, GL_FLOAT, 0);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-        glBindRenderbuffer(GL_RENDERBUFFER, captureRBO);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 512, 512);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, brdfLUTTexture, 0);
-        glViewport(0, 0, 512, 512);
-        brdf_integrate_shader.use();
-        glClear(GL_COLOR_BUFFER_BIT);
-        RenderQuad_IBL();
+        BakeBRDFLUT();
     }
 
     // 5) Upload official 64x64 LTC1 (inverse matrix) and LTC2 (amplitude / Fresnel) LUTs once
     if (!ltc1Texture) {
-        glGenTextures(1, &ltc1Texture);
-        glBindTexture(GL_TEXTURE_2D, ltc1Texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 64, 64, 0, GL_RGBA, GL_FLOAT, LTC1);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RGBA32F;
+        desc.width = 64;
+        desc.height = 64;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_LTC1";
+        ltc1Texture = device.CreateTexture(desc);
+        device.UploadTextureData(ltc1Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC1);
     }
     if (!ltc2Texture) {
-        glGenTextures(1, &ltc2Texture);
-        glBindTexture(GL_TEXTURE_2D, ltc2Texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 64, 64, 0, GL_RGBA, GL_FLOAT, LTC2);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RGBA32F;
+        desc.width = 64;
+        desc.height = 64;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "IBL_LTC2";
+        ltc2Texture = device.CreateTexture(desc);
+        device.UploadTextureData(ltc2Texture, 0, 0, 0, 0, 64, 64, 1, rhi::PixelDataFormat::RGBA32_FLOAT, LTC2);
     }
 
-    glDeleteTextures(1, &tempSkyCubemap);
+    device.DestroyTexture(tempSkyCubemap);
 
     // Ensure SkyAtmosphere refreshes its SkyView LUT for the actual scene SunLight
     atmosphere.MarkParametersDirty();
-
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFBO);
-    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-    glDepthMask(previousDepthWrite);
-    if (previousDepthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    if (previousBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-
     skyTableDirty = false;
 }
 
-IBL::~IBL()
-{
-    if (envCubemap)         glDeleteTextures(1, &envCubemap);
-    if (irradianceMap)      glDeleteTextures(1, &irradianceMap);
-    if (prefilterMap)       glDeleteTextures(1, &prefilterMap);
-    if (brdfLUTTexture)     glDeleteTextures(1, &brdfLUTTexture);
-    if (skyIrradianceArray) glDeleteTextures(1, &skyIrradianceArray);
-    if (skyPrefilterArray)  glDeleteTextures(1, &skyPrefilterArray);
-    if (ltc1Texture)        glDeleteTextures(1, &ltc1Texture);
-    if (ltc2Texture)        glDeleteTextures(1, &ltc2Texture);
-    if (captureFBO)         glDeleteFramebuffers(1, &captureFBO);
-    if (captureRBO)         glDeleteRenderbuffers(1, &captureRBO);
+void IBL::Unload() {
+    if (rhi::HasDevice()) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        if (envCubemap)         device.DestroyTexture(envCubemap);
+        if (irradianceMap)      device.DestroyTexture(irradianceMap);
+        if (prefilterMap)       device.DestroyTexture(prefilterMap);
+        if (brdfLUTTexture)     device.DestroyTexture(brdfLUTTexture);
+        if (skyIrradianceArray) device.DestroyTexture(skyIrradianceArray);
+        if (skyPrefilterArray)  device.DestroyTexture(skyPrefilterArray);
+        if (ltc1Texture)        device.DestroyTexture(ltc1Texture);
+        if (ltc2Texture)        device.DestroyTexture(ltc2Texture);
+        if (m_quadVbo)          device.DestroyBuffer(m_quadVbo);
+    }
+    envCubemap = {};
+    irradianceMap = {};
+    prefilterMap = {};
+    brdfLUTTexture = {};
+    skyIrradianceArray = {};
+    skyPrefilterArray = {};
+    ltc1Texture = {};
+    ltc2Texture = {};
+    m_quadVbo = {};
+}
+
+IBL::~IBL() {
+    Unload();
 }

@@ -2,6 +2,7 @@
 
 #include "renderer/Model.h"
 #include "renderer/Shader.h"
+#include "rhi/RHITypes.h"
 
 class Scene;
 class Camera;
@@ -15,14 +16,14 @@ public:
     static constexpr float SKY_IBL_MIN_LATITUDE = -5.0f;
     static constexpr float SKY_IBL_MAX_LATITUDE = 90.0f;
 
-    unsigned int envCubemap = 0;
-    unsigned int irradianceMap = 0;
-    unsigned int prefilterMap = 0;
-    unsigned int brdfLUTTexture = 0;
-    unsigned int skyIrradianceArray = 0;
-    unsigned int skyPrefilterArray = 0;
-    unsigned int ltc1Texture = 0;
-    unsigned int ltc2Texture = 0;
+    rhi::TextureHandle envCubemap{};
+    rhi::TextureHandle irradianceMap{};
+    rhi::TextureHandle prefilterMap{};
+    rhi::TextureHandle brdfLUTTexture{};
+    rhi::TextureHandle skyIrradianceArray{};
+    rhi::TextureHandle skyPrefilterArray{};
+    rhi::TextureHandle ltc1Texture{};
+    rhi::TextureHandle ltc2Texture{};
 
     void Render(Scene& scene, Camera& camera, RenderProfiler& profiler);
     void RenderSkyAtmosphereTable(SkyAtmosphere& atmosphere, const SunLight& referenceSun, Camera& camera, RenderProfiler& profiler);
@@ -41,7 +42,12 @@ public:
     bool IsDirty() const { return dirty; }
     void MarkSkyTableDirty() { skyTableDirty = true; }
     bool IsSkyTableDirty() const { return skyTableDirty; }
+    void Unload();
+
 private:
+    void EnsureQuadBuffer();
+    void DrawFullscreenQuad();
+    void BakeBRDFLUT();
 
     bool dirty = true;
     bool skyTableDirty = true;
@@ -52,6 +58,5 @@ private:
     Shader prefilter_shader{ "shaders/pbr/prefilter_convolution.vert", "shaders/pbr/prefilter_convolution.frag" };
     Shader brdf_integrate_shader{ "shaders/pbr/brdf_integrate.vert", "shaders/pbr/brdf_integrate.frag" };
 
-    unsigned int captureFBO = 0;
-    unsigned int captureRBO = 0;
+    rhi::BufferHandle m_quadVbo{};
 };

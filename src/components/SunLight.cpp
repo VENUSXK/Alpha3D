@@ -1,5 +1,4 @@
 #include "components/SunLight.h"
-#include "core/opengl.h"
 #include "renderer/LUT.h"
 
 static glm::vec2 TransmittanceParamsToUv(float viewRadius, float zenithCos, float planetRadius, float atmosphereRadius) {
@@ -45,7 +44,7 @@ float SunLight::ComputeGroundIntersectionAngle(float altitude, float planetRadiu
 glm::vec3 SunLight::SampleColorForDirection(const LUT& transmittanceLUT, const glm::vec3& lightDir, const glm::vec3& tint, float altitude, float planetRadius, float atmosphereRadius, float* outGroundIntersectionAngle) const {
     float horizonAngle = ComputeGroundIntersectionAngle(altitude, planetRadius);
     if (outGroundIntersectionAngle) *outGroundIntersectionAngle = horizonAngle;
-    if (!transmittanceLUT.GetTexture()) return tint;
+    if (!transmittanceLUT.IsValid()) return tint;
 
     float viewRadius = glm::clamp(planetRadius + altitude, planetRadius + 1.0f, atmosphereRadius - 1.0f);
     float zenithCos = glm::clamp(glm::normalize(lightDir).y, -1.0f, 1.0f);
@@ -55,9 +54,7 @@ glm::vec3 SunLight::SampleColorForDirection(const LUT& transmittanceLUT, const g
     glm::vec2 uv = TransmittanceParamsToUv(viewRadius, zenithCos, planetRadius, atmosphereRadius);
     int pixelX = glm::clamp(int(uv.x * float(transmittanceLUT.GetWidth() - 1) + 0.5f), 0, transmittanceLUT.GetWidth() - 1);
     int pixelY = glm::clamp(int(uv.y * float(transmittanceLUT.GetHeight() - 1) + 0.5f), 0, transmittanceLUT.GetHeight() - 1);
-    float sampledColor[3] = {};
-    glGetTextureSubImage(transmittanceLUT.GetTexture(), 0, pixelX, pixelY, 0, 1, 1, 1, GL_RGB, GL_FLOAT, sizeof(sampledColor), sampledColor);
-    return tint * glm::vec3(sampledColor[0], sampledColor[1], sampledColor[2]);
+    return tint * transmittanceLUT.ReadPixelRGB(pixelX, pixelY);
 }
 
 glm::vec3 SunLight::SampleColorAtHeight(const LUT& transmittanceLUT, float altitude, float planetRadius, float atmosphereRadius, float* outGroundIntersectionAngle) const {
@@ -66,7 +63,7 @@ glm::vec3 SunLight::SampleColorAtHeight(const LUT& transmittanceLUT, float altit
 
 void SunLight::UpdateColorFromTransmittanceLUT(const LUT& transmittanceLUT, float observerHeight, float planetRadius, float atmosphereRadius) {
     groundIntersectionAngle = ComputeGroundIntersectionAngle(observerHeight, planetRadius);
-    if (!colorDirty || !transmittanceLUT.GetTexture()) return;
+    if (!colorDirty || !transmittanceLUT.IsValid()) return;
     color = SampleColorForDirection(transmittanceLUT, direction, baseColor, observerHeight, planetRadius, atmosphereRadius, &groundIntersectionAngle);
     moonColor = enableMoon
         ? SampleColorForDirection(transmittanceLUT, moonDirection, moonBaseColor, observerHeight, planetRadius, atmosphereRadius)

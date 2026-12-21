@@ -2,15 +2,18 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "components/PointLight.h"
 #include "components/SkyAtmosphere.h"
+#include "components/SunLight.h"
 #include "core/Editor.h"
-#include "core/opengl.h"
+#include "core/Time.h"
 #include "core/Window.h"
 #include "renderer/Camera.h"
 #include "renderer/IBL.h"
-#include "components/PointLight.h"
-#include "components/SunLight.h"
 #include "renderer/Texture.h"
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
+#include "rhi/RHIResources.h"
 #include "scene/GameObject.h"
 #include "scene/Scene.h"
 #include "utils/RenderProfiler.h"
@@ -29,43 +32,52 @@ void VolumetricCloud::Load(Window&, Scene& scene) {
     cloudVolume->Scale(parameters.cloudMapVolumeScale);
 
     loaded = true;
-    loaded &= Texture::Load3D(
-        lowFreqNoiseTex, 128,
-        "assets/textures/nubis2017_lowFrexqTex_128x128/nubis2017.%03d.tga"
+    loaded &= Texture::Load3DRHI(
+        m_lowFreqNoiseTex, 128,
+        "assets/textures/nubis2017_lowFrexqTex_128x128/nubis2017.%03d.tga",
+        "Cloud_LowFreqNoise3D"
     );
-    loaded &= Texture::Load3D(
-        highFreqNoiseTex, 32,
-        "assets/textures/nubis2017_highFrexqTex_32x32/nubis-2017-high-freq.%03d.tga"
+    loaded &= Texture::Load3DRHI(
+        m_highFreqNoiseTex, 32,
+        "assets/textures/nubis2017_highFrexqTex_32x32/nubis-2017-high-freq.%03d.tga",
+        "Cloud_HighFreqNoise3D"
     );
-    loaded &= Texture::Load2D(heightTex, "assets/textures/cloud_height.tga");
-    loaded &= Texture::Load2D(cloudMapTex, "assets/textures/cloud_map.png");
-    glBindTexture(GL_TEXTURE_2D, cloudMapTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    loaded &= Texture::Load2DRHI(m_heightTex, "assets/textures/cloud_height.tga", rhi::AddressMode::Repeat, "Cloud_HeightLUT");
+    loaded &= Texture::Load2DRHI(m_cloudMapTex, "assets/textures/cloud_map.png", rhi::AddressMode::MirroredRepeat, "Cloud_WeatherMap");
 
     // 2-Cascade Beer Cloud Shadow Map (RGB16F array: frontDepth, meanExtinction, totalOpticalDepth)
-    glGenTextures(1, &cloudShadowTexture);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, cloudShadowTexture);
-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB16F, cloudShadowSize, cloudShadowSize, 2, 0, GL_RGB, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::TextureDesc shadowDesc{};
+    shadowDesc.type = rhi::TextureType::Tex2DArray;
+    shadowDesc.format = rhi::Format::RGB16F;
+    shadowDesc.width = static_cast<uint32_t>(cloudShadowSize);
+    shadowDesc.height = static_cast<uint32_t>(cloudShadowSize);
+    shadowDesc.depthOrLayers = 2;
+    shadowDesc.mipLevels = 1;
+    shadowDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    shadowDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    shadowDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    shadowDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    shadowDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    shadowDesc.debugName = "Cloud_ShadowCSM2";
+    m_cloudShadowTexture = device.CreateTexture(shadowDesc);
 
-    glGenFramebuffers(1, &cloudShadowFBO);
-    glBindFramebuffer(GL_FRAMEBUFFER, cloudShadowFBO);
-    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cloudShadowTexture, 0, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-    glGenVertexArrays(1, &shadowFullscreenVao);
+    for (uint32_t cascade = 0; cascade < 2; ++cascade) {
+        rhi::TextureViewDesc viewDesc{};
+        viewDesc.texture = m_cloudShadowTexture;
+        viewDesc.viewType = rhi::TextureType::Tex2D;
+        viewDesc.baseMip = 0;
+        viewDesc.mipCount = 1;
+        viewDesc.baseLayer = cascade;
+        viewDesc.layerCount = 1;
+        viewDesc.debugName = cascade == 0 ? "Cloud_ShadowCascade0" : "Cloud_ShadowCascade1";
+        m_cloudShadowCascadeViews[cascade] = device.CreateTextureView(viewDesc);
+    }
 }
 
 void VolumetricCloud::RenderShadowMap(Camera& camera, const SunLight& sunLight, RenderProfiler& profiler) {
     cloudShadowValid = false;
-    if (!loaded || !cloudVolume || !parameters.castCloudShadow || !cloudShadowFBO || !cloudShadowTexture) return;
+    if (!loaded || !cloudVolume || !parameters.castCloudShadow || !m_cloudShadowTexture) return;
 
     const glm::vec3 activeDir = sunLight.GetActiveDirection();
     const glm::vec3 sunDir = glm::length(activeDir) > 0.0001f
@@ -74,6 +86,9 @@ void VolumetricCloud::RenderShadowMap(Camera& camera, const SunLight& sunLight, 
     if (sunDir.y <= 0.03f) return;
 
     A3_PROFILE_PASS(profiler, "Cloud Shadow Map (CSM)");
+
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "VolumetricCloud/ShadowCSM");
 
     const glm::vec3 shadowCenter(camera.GetPosition().x, parameters.cloudMapVolumeTranslation.y, camera.GetPosition().z);
     const glm::vec3 shadowUp = glm::abs(sunDir.y) > 0.99f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
@@ -85,18 +100,13 @@ void VolumetricCloud::RenderShadowMap(Camera& camera, const SunLight& sunLight, 
     const glm::mat4 shadowView = glm::lookAt(shadowCenter + sunDir * lightDistance, shadowCenter, shadowUp);
     cloudShadowDepthRange = farPlane - nearPlane;
 
-    GLint previousDrawFBO = 0, previousViewport[4] = {};
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-    glGetIntegerv(GL_VIEWPORT, previousViewport);
-    const GLboolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
-    const GLboolean previousBlend = glIsEnabled(GL_BLEND);
-    const GLboolean previousCull = glIsEnabled(GL_CULL_FACE);
-
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cloudShadowFBO);
-    glViewport(0, 0, cloudShadowSize, cloudShadowSize);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
+    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetBlendState({ false });
+    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    cmd.SetColorWriteMask({ true, true, true, true });
+    cmd.SetScissor(false);
+    cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+    cmd.BindVertexBuffer(0, {});
 
     shader_cloud_shadow.use();
     const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
@@ -125,37 +135,45 @@ void VolumetricCloud::RenderShadowMap(Camera& camera, const SunLight& sunLight, 
     shader_cloud_shadow.setVec3("windDirection", parameters.windDirection);
     shader_cloud_shadow.setFloat("windSpeed", parameters.windSpeed);
     shader_cloud_shadow.setFloat("noiseSpeed", parameters.noiseSpeed);
-    shader_cloud_shadow.setFloat("time", static_cast<float>(glfwGetTime()));
+    shader_cloud_shadow.setFloat("time", Time::Now());
 
     shader_cloud_shadow.setInt("lowFreqNoiseTex", 0);
     shader_cloud_shadow.setInt("cloudMapTex", 2);
     shader_cloud_shadow.setInt("heightTex", 3);
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_3D, lowFreqNoiseTex);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, cloudMapTex);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, heightTex);
-    glActiveTexture(GL_TEXTURE0);
+    cmd.BindTexture(0, m_lowFreqNoiseTex);
+    cmd.BindTexture(2, m_cloudMapTex);
+    cmd.BindTexture(3, m_heightTex);
 
-    glBindVertexArray(shadowFullscreenVao);
     for (int cascade = 0; cascade < 2; ++cascade) {
         const float extent = cascadeExtents[cascade];
         const glm::mat4 shadowProj = glm::ortho(-extent, extent, -extent, extent, nearPlane, farPlane);
         cloudShadowViewProjections[cascade] = shadowProj * shadowView;
 
-        glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cloudShadowTexture, 0, cascade);
-        shader_cloud_shadow.setMat4("invCloudShadowViewProjection", glm::inverse(cloudShadowViewProjections[cascade]));
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
-    glBindVertexArray(0);
+        rhi::RenderingAttachmentDesc colorAtt{};
+        colorAtt.view = m_cloudShadowCascadeViews[cascade];
+        colorAtt.loadOp = rhi::LoadOp::DontCare;
+        colorAtt.storeOp = rhi::StoreOp::Store;
 
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-    if (previousDepthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    if (previousBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-    if (previousCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+        rhi::RenderingInfo renderInfo{};
+        renderInfo.renderArea = { 0, 0, static_cast<uint32_t>(cloudShadowSize), static_cast<uint32_t>(cloudShadowSize) };
+        renderInfo.colorAttachments = { colorAtt };
+
+        cmd.BeginRendering(renderInfo);
+        shader_cloud_shadow.setMat4("invCloudShadowViewProjection", glm::inverse(cloudShadowViewProjections[cascade]));
+        cmd.Draw(3);
+        cmd.EndRendering();
+    }
+
+    cmd.Barrier({
+        m_cloudShadowTexture,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
 
     cloudShadowValid = true;
 }
@@ -163,13 +181,16 @@ void VolumetricCloud::RenderShadowMap(Camera& camera, const SunLight& sunLight, 
 void VolumetricCloud::RenderGodRays(
     Camera& camera,
     const SunLight& sunLight,
-    unsigned int sceneDepthTexture,
-    unsigned int terrainShadowTexture,
+    rhi::TextureHandle sceneDepthTexture,
+    rhi::TextureHandle terrainShadowTexture,
     const glm::mat4& terrainShadowViewProjection,
     const std::vector<PointLight>& spotLights,
-    unsigned int spotShadowTexture,
+    rhi::TextureHandle spotShadowTexture,
     const glm::mat4* spotShadowMatrices,
-    RenderProfiler& profiler
+    RenderProfiler& profiler,
+    rhi::TextureHandle compositeTargetColor,
+    int targetWidth,
+    int targetHeight
 ) {
     if (!loaded || !parameters.enableGodRays) return;
 
@@ -189,139 +210,167 @@ void VolumetricCloud::RenderGodRays(
 
     A3_PROFILE_PASS(profiler, "Volumetric God Rays");
 
-    GLint previousDrawFBO = 0, previousViewport[4] = {};
-    GLint previousBlendSrcRGB = GL_ONE, previousBlendDstRGB = GL_ZERO;
-    GLint previousBlendSrcAlpha = GL_ONE, previousBlendDstAlpha = GL_ZERO;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFBO);
-    glGetIntegerv(GL_VIEWPORT, previousViewport);
-    glGetIntegerv(GL_BLEND_SRC_RGB, &previousBlendSrcRGB);
-    glGetIntegerv(GL_BLEND_DST_RGB, &previousBlendDstRGB);
-    glGetIntegerv(GL_BLEND_SRC_ALPHA, &previousBlendSrcAlpha);
-    glGetIntegerv(GL_BLEND_DST_ALPHA, &previousBlendDstAlpha);
-    const GLboolean previousDepthTest = glIsEnabled(GL_DEPTH_TEST);
-    const GLboolean previousBlend = glIsEnabled(GL_BLEND);
-    const GLboolean previousCull = glIsEnabled(GL_CULL_FACE);
-    GLboolean previousDepthWrite = GL_TRUE;
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &previousDepthWrite);
+    rhi::RHIDevice& device = rhi::GetDevice();
+    rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "VolumetricCloud/GodRays");
 
-    const int targetW = glm::max(previousViewport[2] / 2, 1);
-    const int targetH = glm::max(previousViewport[3] / 2, 1);
-    if (!godRayFBO) glGenFramebuffers(1, &godRayFBO);
-    if (!godRayTexture) glGenTextures(1, &godRayTexture);
-    if (godRayWidth != targetW || godRayHeight != targetH) {
-        godRayWidth = targetW;
-        godRayHeight = targetH;
-        glBindTexture(GL_TEXTURE_2D, godRayTexture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, godRayWidth, godRayHeight, 0, GL_RGBA, GL_FLOAT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindFramebuffer(GL_FRAMEBUFFER, godRayFBO);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, godRayTexture, 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    if (targetWidth <= 0 || targetHeight <= 0) {
+        const rhi::ViewportState vp = cmd.GetViewport();
+        targetWidth = static_cast<int>(vp.width);
+        targetHeight = static_cast<int>(vp.height);
+    }
+
+    const int halfW = glm::max(targetWidth / 2, 1);
+    const int halfH = glm::max(targetHeight / 2, 1);
+    if (!m_godRayTexture || godRayWidth != halfW || godRayHeight != halfH) {
+        if (m_godRayTexture) device.DestroyTexture(m_godRayTexture);
+        godRayWidth = halfW;
+        godRayHeight = halfH;
+
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RGBA16F;
+        desc.width = static_cast<uint32_t>(godRayWidth);
+        desc.height = static_cast<uint32_t>(godRayHeight);
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+        desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+        desc.debugName = "Cloud_GodRaysHalf";
+        m_godRayTexture = device.CreateTexture(desc);
     }
 
     // 1) Half-res 3D volumetric god ray integration
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, godRayFBO);
-    glViewport(0, 0, godRayWidth, godRayHeight);
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
+    {
+        rhi::RenderingAttachmentDesc colorAtt{};
+        colorAtt.texture = m_godRayTexture;
+        colorAtt.loadOp = rhi::LoadOp::DontCare;
+        colorAtt.storeOp = rhi::StoreOp::Store;
 
-    shader_cloud_god_rays.use();
-    shader_cloud_god_rays.setMat4("invProjection", glm::inverse(camera.GetProjection()));
-    shader_cloud_god_rays.setMat4("invView", glm::inverse(camera.GetView()));
-    shader_cloud_god_rays.setVec3("cameraPos", camera.GetPosition());
+        rhi::RenderingInfo renderInfo{};
+        renderInfo.renderArea = { 0, 0, static_cast<uint32_t>(godRayWidth), static_cast<uint32_t>(godRayHeight) };
+        renderInfo.colorAttachments = { colorAtt };
 
-    shader_cloud_god_rays.setBool("enableSunGodRays", enableSunRays);
-    shader_cloud_god_rays.setVec3("lightDirection", sunDir);
-    shader_cloud_god_rays.setVec3("lightColor", sunLight.GetActiveColor());
-    shader_cloud_god_rays.setFloat("lightIntensity", sunLight.GetActiveIntensity());
+        cmd.BeginRendering(renderInfo);
+        cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+        cmd.SetBlendState({ false });
+        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+        cmd.SetColorWriteMask({ true, true, true, true });
+        cmd.SetScissor(false);
+        cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+        cmd.BindVertexBuffer(0, {});
 
-    shader_cloud_god_rays.setBool("hasSceneDepth", sceneDepthTexture != 0);
-    shader_cloud_god_rays.setInt("sceneDepthTex", 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, sceneDepthTexture);
+        shader_cloud_god_rays.use();
+        shader_cloud_god_rays.setMat4("invProjection", glm::inverse(camera.GetProjection()));
+        shader_cloud_god_rays.setMat4("invView", glm::inverse(camera.GetView()));
+        shader_cloud_god_rays.setVec3("cameraPos", camera.GetPosition());
 
-    shader_cloud_god_rays.setBool("useCloudShadow", enableSunRays);
-    shader_cloud_god_rays.setInt("cloudShadowMap", 1);
-    shader_cloud_god_rays.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
-    shader_cloud_god_rays.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
-    shader_cloud_god_rays.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
-    shader_cloud_god_rays.setFloat("cloudShadowStrength", parameters.cloudShadowStrength);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, cloudShadowTexture);
+        shader_cloud_god_rays.setBool("enableSunGodRays", enableSunRays);
+        shader_cloud_god_rays.setVec3("lightDirection", sunDir);
+        shader_cloud_god_rays.setVec3("lightColor", sunLight.GetActiveColor());
+        shader_cloud_god_rays.setFloat("lightIntensity", sunLight.GetActiveIntensity());
 
-    shader_cloud_god_rays.setBool("useTerrainVolumeShadow", enableSunRays && terrainShadowTexture != 0);
-    shader_cloud_god_rays.setInt("terrainShadowMap", 2);
-    shader_cloud_god_rays.setMat4("terrainShadowViewProjection", terrainShadowViewProjection);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, terrainShadowTexture);
+        shader_cloud_god_rays.setBool("hasSceneDepth", sceneDepthTexture.IsValid());
+        shader_cloud_god_rays.setInt("sceneDepthTex", 0);
+        cmd.BindTexture(0, sceneDepthTexture);
 
-    int spotIdx = 0;
-    for (const PointLight& pl : spotLights) {
-        if (!pl.enabled || pl.intensity <= 0.0f || spotIdx >= 3) continue;
-        const std::string s = std::to_string(spotIdx);
-        const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
-        const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
-        shader_cloud_god_rays.setVec3("spotLightPositions[" + s + "]", pl.position);
-        shader_cloud_god_rays.setVec3("spotLightRights[" + s + "]", glm::normalize(pl.right));
-        shader_cloud_god_rays.setVec3("spotLightUps[" + s + "]", glm::normalize(pl.up));
-        shader_cloud_god_rays.setVec3("spotLightDirections[" + s + "]", glm::normalize(pl.direction));
-        shader_cloud_god_rays.setVec3("spotLightBarnTan[" + s + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
-        shader_cloud_god_rays.setVec3("spotLightSizes[" + s + "]", glm::vec3(pl.width, pl.height, 0.0f));
-        shader_cloud_god_rays.setVec3("spotLightColors[" + s + "]", pl.color);
-        shader_cloud_god_rays.setFloat("spotLightIntensities[" + s + "]", pl.intensity * 250.0f);
-        shader_cloud_god_rays.setFloat("spotLightRanges[" + s + "]", pl.range);
-        shader_cloud_god_rays.setFloat("spotLightBeamStrengths[" + s + "]", pl.beamStrength);
-        if (spotShadowMatrices) {
-            shader_cloud_god_rays.setMat4("spotShadowViewProjections[" + s + "]", spotShadowMatrices[spotIdx]);
+        shader_cloud_god_rays.setBool("useCloudShadow", enableSunRays);
+        shader_cloud_god_rays.setInt("cloudShadowMap", 1);
+        shader_cloud_god_rays.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
+        shader_cloud_god_rays.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
+        shader_cloud_god_rays.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
+        shader_cloud_god_rays.setFloat("cloudShadowStrength", parameters.cloudShadowStrength);
+        cmd.BindTexture(1, m_cloudShadowTexture);
+
+        shader_cloud_god_rays.setBool("useTerrainVolumeShadow", enableSunRays && terrainShadowTexture.IsValid());
+        shader_cloud_god_rays.setInt("terrainShadowMap", 2);
+        shader_cloud_god_rays.setMat4("terrainShadowViewProjection", terrainShadowViewProjection);
+        cmd.BindTexture(2, terrainShadowTexture);
+
+        int spotIdx = 0;
+        for (const PointLight& pl : spotLights) {
+            if (!pl.enabled || pl.intensity <= 0.0f || spotIdx >= 3) continue;
+            const std::string s = std::to_string(spotIdx);
+            const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
+            const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
+            shader_cloud_god_rays.setVec3("spotLightPositions[" + s + "]", pl.position);
+            shader_cloud_god_rays.setVec3("spotLightRights[" + s + "]", glm::normalize(pl.right));
+            shader_cloud_god_rays.setVec3("spotLightUps[" + s + "]", glm::normalize(pl.up));
+            shader_cloud_god_rays.setVec3("spotLightDirections[" + s + "]", glm::normalize(pl.direction));
+            shader_cloud_god_rays.setVec3("spotLightBarnTan[" + s + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
+            shader_cloud_god_rays.setVec3("spotLightSizes[" + s + "]", glm::vec3(pl.width, pl.height, 0.0f));
+            shader_cloud_god_rays.setVec3("spotLightColors[" + s + "]", pl.color);
+            shader_cloud_god_rays.setFloat("spotLightIntensities[" + s + "]", pl.intensity * 250.0f);
+            shader_cloud_god_rays.setFloat("spotLightRanges[" + s + "]", pl.range);
+            shader_cloud_god_rays.setFloat("spotLightBeamStrengths[" + s + "]", pl.beamStrength);
+            if (spotShadowMatrices) {
+                shader_cloud_god_rays.setMat4("spotShadowViewProjections[" + s + "]", spotShadowMatrices[spotIdx]);
+            }
+            ++spotIdx;
         }
-        ++spotIdx;
+        shader_cloud_god_rays.setInt("spotLightCount", spotIdx);
+        shader_cloud_god_rays.setBool("useSpotShadows", spotIdx > 0 && spotShadowTexture.IsValid() && spotShadowMatrices != nullptr);
+        shader_cloud_god_rays.setInt("spotShadowMap", 3);
+        cmd.BindTexture(3, spotShadowTexture);
+
+        shader_cloud_god_rays.setFloat("godRayDensity", parameters.godRayDensity);
+        shader_cloud_god_rays.setFloat("godRayAnisotropy", parameters.godRayAnisotropy);
+        shader_cloud_god_rays.setFloat("godRayMaxDistance", parameters.godRayMaxDistance);
+        shader_cloud_god_rays.setFloat("godRayHeightFalloff", parameters.godRayHeightFalloff);
+        const float cloudBottomY = parameters.cloudMapVolumeTranslation.y - parameters.cloudMapVolumeScale.y * 0.5f;
+        shader_cloud_god_rays.setFloat("cloudBottomY", cloudBottomY);
+        shader_cloud_god_rays.setInt("frameIndex", godRayFrameIndex++);
+
+        cmd.Draw(3);
+        cmd.EndRendering();
+
+        cmd.Barrier({
+            m_godRayTexture,
+            rhi::PipelineStage::ColorAttachmentOutput,
+            rhi::AccessFlags::ColorAttachmentWrite,
+            rhi::PipelineStage::FragmentShader,
+            rhi::AccessFlags::ShaderSampledRead,
+            rhi::TextureLayout::General,
+            rhi::TextureLayout::General
+        });
     }
-    shader_cloud_god_rays.setInt("spotLightCount", spotIdx);
-    shader_cloud_god_rays.setBool("useSpotShadows", spotIdx > 0 && spotShadowTexture != 0 && spotShadowMatrices != nullptr);
-    shader_cloud_god_rays.setInt("spotShadowMap", 3);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, spotShadowTexture);
 
-    shader_cloud_god_rays.setFloat("godRayDensity", parameters.godRayDensity);
-    shader_cloud_god_rays.setFloat("godRayAnisotropy", parameters.godRayAnisotropy);
-    shader_cloud_god_rays.setFloat("godRayMaxDistance", parameters.godRayMaxDistance);
-    shader_cloud_god_rays.setFloat("godRayHeightFalloff", parameters.godRayHeightFalloff);
-    const float cloudBottomY = parameters.cloudMapVolumeTranslation.y - parameters.cloudMapVolumeScale.y * 0.5f;
-    shader_cloud_god_rays.setFloat("cloudBottomY", cloudBottomY);
-    shader_cloud_god_rays.setInt("frameIndex", godRayFrameIndex++);
+    // 2) Composite back onto HDR target: final = inScatter + sceneColor * transmittance
+    if (compositeTargetColor.IsValid()) {
+        rhi::RenderingAttachmentDesc colorAtt{};
+        colorAtt.texture = compositeTargetColor;
+        colorAtt.loadOp = rhi::LoadOp::Load;
+        colorAtt.storeOp = rhi::StoreOp::Store;
 
-    glBindVertexArray(shadowFullscreenVao);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+        rhi::RenderingInfo renderInfo{};
+        renderInfo.renderArea = { 0, 0, static_cast<uint32_t>(targetWidth), static_cast<uint32_t>(targetHeight) };
+        renderInfo.colorAttachments = { colorAtt };
 
-    // 2) Composite back onto HDR viewport: final = inScatter + sceneColor * transmittance
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFBO);
-    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_SRC_ALPHA);
+        cmd.BeginRendering(renderInfo);
+        cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+        cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::SrcAlpha });
+        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+        cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+        cmd.BindVertexBuffer(0, {});
 
-    shader_cloud_god_rays_composite.use();
-    shader_cloud_god_rays_composite.setInt("godRayTexture", 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, godRayTexture);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    glBindVertexArray(0);
-
-    glBlendFuncSeparate(previousBlendSrcRGB, previousBlendDstRGB, previousBlendSrcAlpha, previousBlendDstAlpha);
-    glDepthMask(previousDepthWrite);
-    if (previousDepthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    if (previousBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
-    if (previousCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+        shader_cloud_god_rays_composite.use();
+        shader_cloud_god_rays_composite.setInt("godRayTexture", 0);
+        cmd.BindTexture(0, m_godRayTexture);
+        cmd.Draw(3);
+        cmd.EndRendering();
+    }
 }
 
 void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, const SkyAtmosphere& atmosphere, const IBL& ibl, bool useAerialPerspective, bool outputLinear) {
     if (!loaded || !cloudVolume) return;
 
     A3_PROFILE_PASS(profiler, "Volumetric Cloud Cube");
+
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, "VolumetricCloud/Cube");
+
     shader_volumetric_cloud.use();
 
     const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
@@ -332,14 +381,9 @@ void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const Sun
     shader_volumetric_cloud.setMat4("view", camera.GetView());
     shader_volumetric_cloud.setMat4("projection", camera.GetProjection());
     shader_volumetric_cloud.setVec3("cameraPos", camera.GetPosition());
-    GLint viewport[4] = {};
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    shader_volumetric_cloud.setVec4("viewportRect", glm::vec4(
-        static_cast<float>(viewport[0]),
-        static_cast<float>(viewport[1]),
-        static_cast<float>(viewport[2]),
-        static_cast<float>(viewport[3])
-    ));
+
+    const rhi::ViewportState vp = cmd.GetViewport();
+    shader_volumetric_cloud.setVec4("viewportRect", glm::vec4(vp.x, vp.y, vp.width, vp.height));
     shader_volumetric_cloud.setMat4("invProjection", glm::inverse(camera.GetProjection()));
     shader_volumetric_cloud.setMat4("invView", glm::inverse(camera.GetView()));
     shader_volumetric_cloud.setBool("outputLinear", outputLinear);
@@ -408,7 +452,7 @@ void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const Sun
     shader_volumetric_cloud.setFloat("windSpeed", parameters.windSpeed);
     shader_volumetric_cloud.setFloat("noiseSpeed", parameters.noiseSpeed);
     shader_volumetric_cloud.setVec3("windDirection", parameters.windDirection);
-    shader_volumetric_cloud.setFloat("time", static_cast<float>(glfwGetTime()));
+    shader_volumetric_cloud.setFloat("time", Time::Now());
     shader_volumetric_cloud.setFloat("cloudTopOffset", parameters.cloudTopOffset);
 
     shader_volumetric_cloud.setInt("primarySteps", parameters.primarySteps);
@@ -434,7 +478,7 @@ void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const Sun
     shader_volumetric_cloud.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere.parameters.aerialPerspectiveSize, 1));
     shader_volumetric_cloud.setInt("aerialPerspectiveVolume", 4);
 
-    const bool hasSkyIBL = ibl.skyIrradianceArray != 0;
+    const bool hasSkyIBL = ibl.skyIrradianceArray.IsValid();
     const float activeLat = sunLight.GetActiveLatitude();
     const float skySlice = IBL::LatitudeToSlice(activeLat);
     const float skySlice0 = glm::floor(skySlice);
@@ -454,26 +498,12 @@ void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const Sun
     shader_volumetric_cloud.setInt("cloudMapTex", 2);
     shader_volumetric_cloud.setInt("heightTex", 3);
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_3D, lowFreqNoiseTex);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_3D, highFreqNoiseTex);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, cloudMapTex);
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, heightTex);
+    cmd.BindTexture(0, m_lowFreqNoiseTex);
+    cmd.BindTexture(1, m_highFreqNoiseTex);
+    cmd.BindTexture(2, m_cloudMapTex);
+    cmd.BindTexture(3, m_heightTex);
     if (applyAerialPerspective) atmosphere.BindAerialPerspectiveVolume(4);
     if (hasSkyIBL) ibl.BindSkyIrradianceArray(5);
-    glActiveTexture(GL_TEXTURE0);
-
-    const GLboolean cullEnabled = glIsEnabled(GL_CULL_FACE);
-    const GLboolean depthClampEnabled = glIsEnabled(GL_DEPTH_CLAMP);
-    GLboolean depthWriteEnabled = GL_TRUE;
-    GLint previousCullMode = 0;
-    GLint previousDepthFunction = 0;
-    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWriteEnabled);
-    glGetIntegerv(GL_CULL_FACE_MODE, &previousCullMode);
-    glGetIntegerv(GL_DEPTH_FUNC, &previousDepthFunction);
 
     const glm::vec3 localCameraPos = glm::vec3(
         inverseModel * glm::vec4(camera.GetPosition(), 1.0f)
@@ -484,45 +514,38 @@ void VolumetricCloud::Render(Camera& camera, RenderProfiler& profiler, const Sun
         localCameraPos.y >= -0.5f - epsilon && localCameraPos.y <= 0.5f + epsilon &&
         localCameraPos.z >= -0.5f - epsilon && localCameraPos.z <= 0.5f + epsilon;
 
-    glEnable(GL_DEPTH_CLAMP);
-    glEnable(GL_CULL_FACE);
-    glCullFace(cameraInsideVolume ? GL_FRONT : GL_BACK);
-    glDepthMask(GL_FALSE);
-    glDepthFunc(GL_LEQUAL);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    cmd.SetDepthState({ true, false, rhi::CompareOp::LessEqual, /*depthClampEnable=*/true });
+    cmd.SetRasterState({ cameraInsideVolume ? rhi::CullMode::Front : rhi::CullMode::Back, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha });
 
     cloudVolume->Draw();
-
-    glDepthMask(depthWriteEnabled);
-    glDepthFunc(previousDepthFunction);
-    glCullFace(previousCullMode);
-    if (cullEnabled) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
-    if (depthClampEnabled) glEnable(GL_DEPTH_CLAMP); else glDisable(GL_DEPTH_CLAMP);
 }
 
 void VolumetricCloud::Unload() {
-    glDisable(GL_BLEND);
-    glDeleteTextures(1, &lowFreqNoiseTex);
-    glDeleteTextures(1, &highFreqNoiseTex);
-    glDeleteTextures(1, &cloudMapTex);
-    glDeleteTextures(1, &heightTex);
-    glDeleteTextures(1, &cloudShadowTexture);
-    glDeleteFramebuffers(1, &cloudShadowFBO);
-    glDeleteTextures(1, &godRayTexture);
-    glDeleteFramebuffers(1, &godRayFBO);
-    glDeleteVertexArrays(1, &shadowFullscreenVao);
+    if (rhi::HasDevice()) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        for (rhi::TextureViewHandle& v : m_cloudShadowCascadeViews) {
+            if (v) device.DestroyTextureView(v);
+            v = {};
+        }
+        if (m_lowFreqNoiseTex) device.DestroyTexture(m_lowFreqNoiseTex);
+        if (m_highFreqNoiseTex) device.DestroyTexture(m_highFreqNoiseTex);
+        if (m_cloudMapTex) device.DestroyTexture(m_cloudMapTex);
+        if (m_heightTex) device.DestroyTexture(m_heightTex);
+        if (m_cloudShadowTexture) device.DestroyTexture(m_cloudShadowTexture);
+        if (m_godRayTexture) device.DestroyTexture(m_godRayTexture);
+    }
 
-    lowFreqNoiseTex = 0;
-    highFreqNoiseTex = 0;
-    cloudMapTex = 0;
-    heightTex = 0;
-    cloudShadowTexture = 0;
-    cloudShadowFBO = 0;
-    godRayTexture = 0;
-    godRayFBO = 0;
+    m_lowFreqNoiseTex = {};
+    m_highFreqNoiseTex = {};
+    m_cloudMapTex = {};
+    m_heightTex = {};
+    m_cloudShadowTexture = {};
+    m_cloudShadowCascadeViews[0] = {};
+    m_cloudShadowCascadeViews[1] = {};
+    m_godRayTexture = {};
     godRayWidth = 0;
     godRayHeight = 0;
-    shadowFullscreenVao = 0;
     cloudShadowValid = false;
     cloudVolume = nullptr;
     loaded = false;
@@ -569,19 +592,12 @@ void VolumetricCloud::BindAnalyticShadowUniforms(Shader& shader, const SunLight&
     shader.setVec3("cloudWindDirection", parameters.windDirection);
     shader.setFloat("cloudWindSpeed", parameters.windSpeed);
     shader.setFloat("cloudNoiseSpeed", parameters.noiseSpeed);
-    shader.setFloat("cloudTime", static_cast<float>(glfwGetTime()));
+    shader.setFloat("cloudTime", Time::Now());
 
-    shader.setInt("cloudLowFreqNoiseTex", 11);
-    shader.setInt("cloudMapTex", 14);
-    shader.setInt("cloudHeightTex", 15);
-
-    glActiveTexture(GL_TEXTURE11);
-    glBindTexture(GL_TEXTURE_3D, lowFreqNoiseTex);
-    glActiveTexture(GL_TEXTURE14);
-    glBindTexture(GL_TEXTURE_2D, cloudMapTex);
-    glActiveTexture(GL_TEXTURE15);
-    glBindTexture(GL_TEXTURE_2D, heightTex);
-    glActiveTexture(GL_TEXTURE0);
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    cmd.BindTexture(11, m_lowFreqNoiseTex);
+    cmd.BindTexture(14, m_cloudMapTex);
+    cmd.BindTexture(15, m_heightTex);
 }
 
 void VolumetricCloud::RenderEditor(Editor& editor) {

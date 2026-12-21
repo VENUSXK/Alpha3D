@@ -1,24 +1,31 @@
 #pragma once
-#include "core/opengl.h"
 
-class Camera;
+#include "rhi/RHIResources.h"
+#include "rhi/RHITypes.h"
+
 class Viewport {
 public:
     ~Viewport();
     void Init(float width, float height);
     void Resize(float width, float height);
-    void BeginRender();
-    void EndRender();
     void Unload();
-    GLuint GetFBOId() const { return this->fboID; }
-    GLuint GetColorTexture() const { return colorTexture; }
-    GLuint GetDepthTexture() const { return depthTexture; }
+
+    rhi::TextureHandle GetColorTexture() const { return m_colorTexture; }
+    rhi::TextureHandle GetDepthTexture() const { return m_depthTexture; }
     float GetWidth() const { return width; }
     float GetHeight() const { return height; }
 
+    rhi::RenderingInfo MakeRenderingInfo(
+        rhi::LoadOp colorLoad = rhi::LoadOp::Load,
+        rhi::LoadOp depthLoad = rhi::LoadOp::Load,
+        bool includeDepth = true
+    ) const;
+
 private:
-    GLuint fboID = 0;
-    GLuint colorTexture = 0;
-    GLuint depthTexture = 0;
-    float width = 0, height = 0;
+    void AllocateAttachments();
+
+    rhi::TextureHandle m_colorTexture{};
+    rhi::TextureHandle m_depthTexture{};
+    float width = 0.0f;
+    float height = 0.0f;
 };

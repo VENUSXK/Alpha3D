@@ -3,6 +3,7 @@
 #include <string>
 
 #include "core/Viewport.h"
+#include "rhi/RHITypes.h"
 
 class Camera;
 class PostProcess;
@@ -33,8 +34,7 @@ private:
 
     Viewport hdrViewport;
     bool hdrViewportInitialized = false;
-    unsigned int outputFramebuffer = 0;
-    unsigned int outputTexture = 0;
+    rhi::TextureHandle m_outputTexture{};
     int allocatedWidth = 0;
     int allocatedHeight = 0;
     bool captureRequested = false;

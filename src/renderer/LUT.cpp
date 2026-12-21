@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "core/Log.h"
-#include "core/opengl.h"
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
+#include "rhi/RHIResources.h"
 #include "stb_image_write.h"
 
 LUT::LUT(std::string name, int width, int height)
@@ -14,62 +16,99 @@ LUT::LUT(std::string name, int width, int height)
 }
 
 LUT::~LUT() {
-    if (texture) glDeleteTextures(1, &texture);
+    if (m_texture && rhi::HasDevice()) {
+        rhi::GetDevice().DestroyTexture(m_texture);
+    }
+    m_texture = {};
 }
 
 LUT::LUT(LUT&& other) noexcept
-    : name(std::move(other.name)), texture(other.texture), width(other.width), height(other.height) {
-    other.texture = 0;
+    : name(std::move(other.name)), m_texture(other.m_texture), width(other.width), height(other.height) {
+    other.m_texture = {};
 }
 
 LUT& LUT::operator=(LUT&& other) noexcept {
     if (this == &other) return *this;
-    if (texture) glDeleteTextures(1, &texture);
+    if (m_texture && rhi::HasDevice()) {
+        rhi::GetDevice().DestroyTexture(m_texture);
+    }
 
     name = std::move(other.name);
-    texture = other.texture;
+    m_texture = other.m_texture;
     width = other.width;
     height = other.height;
-    other.texture = 0;
+    other.m_texture = {};
     return *this;
 }
 
 void LUT::Allocate() {
-    if (!texture) glGenTextures(1, &texture);
+    if (m_texture) return;
 
-    GLint previousTexture = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGB, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, previousTexture);
+    rhi::TextureDesc desc{};
+    desc.type = rhi::TextureType::Tex2D;
+    desc.format = rhi::Format::RGB16F;
+    desc.width = static_cast<uint32_t>(std::max(width, 1));
+    desc.height = static_cast<uint32_t>(std::max(height, 1));
+    desc.mipLevels = 1;
+    desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc;
+    desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    desc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    desc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    desc.debugName = name.c_str();
+
+    m_texture = rhi::GetDevice().CreateTexture(desc);
 }
 
 void LUT::Bind(unsigned int slot) const {
-    glActiveTexture(GL_TEXTURE0 + slot);
-    glBindTexture(GL_TEXTURE_2D, texture);
+    if (!rhi::HasDevice()) return;
+    rhi::GetDevice().GetImmediateCommandList().BindTexture(slot, m_texture);
+}
+
+glm::vec3 LUT::ReadPixelRGB(int x, int y) const {
+    if (!m_texture || !rhi::HasDevice()) return glm::vec3(1.0f);
+    const int clampedX = std::clamp(x, 0, std::max(width - 1, 0));
+    const int clampedY = std::clamp(y, 0, std::max(height - 1, 0));
+    float rgb[3] = { 1.0f, 1.0f, 1.0f };
+    rhi::GetDevice().ReadTextureData(
+        m_texture,
+        0,
+        static_cast<uint32_t>(clampedX),
+        static_cast<uint32_t>(clampedY),
+        0,
+        1, 1, 1,
+        rhi::PixelDataFormat::RGB32_FLOAT,
+        sizeof(rgb),
+        rgb
+    );
+    return glm::vec3(rgb[0], rgb[1], rgb[2]);
 }
 
 bool LUT::Save(const std::string& path) const {
-    if (!texture) return false;
+    if (!m_texture || !rhi::HasDevice()) return false;
 
-    std::vector<float> pixels(static_cast<size_t>(width) * height * 3);
+    std::vector<float> pixels(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
+    if (!rhi::GetDevice().ReadTextureData(
+            m_texture,
+            0,
+            0, 0, 0,
+            static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height),
+            1,
+            rhi::PixelDataFormat::RGB32_FLOAT,
+            pixels.size() * sizeof(float),
+            pixels.data()
+        )) {
+        return false;
+    }
+
     std::vector<unsigned char> image(pixels.size());
-    GLint previousTexture = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGB, GL_FLOAT, pixels.data());
-    glBindTexture(GL_TEXTURE_2D, previousTexture);
-
     for (int y = 0; y < height; ++y) {
         const int flippedY = height - 1 - y;
         for (int x = 0; x < width; ++x) {
             for (int channel = 0; channel < 3; ++channel) {
-                const size_t source = (static_cast<size_t>(y) * width + x) * 3 + channel;
-                const size_t target = (static_cast<size_t>(flippedY) * width + x) * 3 + channel;
+                const std::size_t source = (static_cast<std::size_t>(y) * width + x) * 3 + channel;
+                const std::size_t target = (static_cast<std::size_t>(flippedY) * width + x) * 3 + channel;
                 image[target] = static_cast<unsigned char>(std::clamp(pixels[source], 0.0f, 1.0f) * 255.0f);
             }
         }

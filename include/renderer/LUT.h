@@ -1,6 +1,9 @@
 #pragma once
 
 #include <string>
+#include <glm/glm.hpp>
+
+#include "rhi/RHITypes.h"
 
 class LUT {
 public:
@@ -13,17 +16,19 @@ public:
     LUT& operator=(LUT&& other) noexcept;
 
     const std::string& GetName() const { return name; }
-    unsigned int GetTexture() const { return texture; }
+    rhi::TextureHandle GetTextureHandle() const { return m_texture; }
+    bool IsValid() const { return m_texture.IsValid(); }
     int GetWidth() const { return width; }
     int GetHeight() const { return height; }
 
     void Allocate();
     void Bind(unsigned int slot = 0) const;
+    glm::vec3 ReadPixelRGB(int x, int y) const;
     bool Save(const std::string& path) const;
 
 private:
     std::string name;
-    unsigned int texture = 0;
+    rhi::TextureHandle m_texture{};
     int width = 0;
     int height = 0;
 };

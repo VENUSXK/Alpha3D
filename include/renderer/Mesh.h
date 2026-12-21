@@ -1,11 +1,12 @@
 #pragma once
+
 #include <cstddef>
-#include <vector>
 #include <utility>
+#include <vector>
 #include <glm/glm.hpp>
 
 #include "renderer/Texture.h"
-
+#include "rhi/RHITypes.h"
 
 struct Vertex {
     glm::vec3 Position;
@@ -38,30 +39,23 @@ public:
     void FillMissingTextures();
     std::pair<glm::vec3, glm::vec3> FlattenArea(const glm::vec2& center, float height, float radius, float transitionWidth);
 
-    void Bind();
-    
     void Draw();
     void Draw(Shader& shader);
 
-
-    // life time contorl
-    // stop copying
     Mesh(const Mesh&) = delete;
     Mesh& operator=(const Mesh&) = delete;
 
-    // allow moving
-    Mesh(Mesh&& other) noexcept :
-        vao(other.vao), vbo(other.vbo), ebo(other.ebo),
-        vertices(std::move(other.vertices)),
-        indices(std::move(other.indices)),
-        textures(std::move(other.textures)),
-        material(other.material),
-        hasNormalMap(other.hasNormalMap),
-        vertex_count(other.vertex_count)
-    {
-        other.vao = 0;
-        other.vbo = 0;
-        other.ebo = 0;
+    Mesh(Mesh&& other) noexcept
+        : vertices(std::move(other.vertices)),
+          indices(std::move(other.indices)),
+          textures(std::move(other.textures)),
+          material(other.material),
+          hasNormalMap(other.hasNormalMap),
+          m_vbo(other.m_vbo),
+          m_ebo(other.m_ebo),
+          vertex_count(other.vertex_count) {
+        other.m_vbo = {};
+        other.m_ebo = {};
     }
 
 private:
@@ -70,8 +64,7 @@ private:
     std::vector<Texture> textures;
     PBRMaterial material;
     bool hasNormalMap = false;
-    unsigned int vao = 0;
-    unsigned int vbo = 0;
-    unsigned int ebo = 0;
+    rhi::BufferHandle m_vbo{};
+    rhi::BufferHandle m_ebo{};
     std::size_t vertex_count = 0;
 };

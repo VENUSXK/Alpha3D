@@ -2,7 +2,7 @@
 
 #include <glm/glm.hpp>
 
-#include "renderer/Shader.h"
+#include "rhi/RHITypes.h"
 
 class RenderProfiler;
 
@@ -18,10 +18,11 @@ public:
     float contactShadowLength = 2.0f;
     float contactShadowThickness = 0.5f;
 
+    GTAO();
     ~GTAO();
 
-    unsigned int Render(
-        unsigned int sceneDepthTexture,
+    rhi::TextureHandle Render(
+        rhi::TextureHandle sceneDepthTexture,
         const glm::mat4& projection,
         const glm::vec3& viewSunDir,
         int fullWidth,
@@ -29,16 +30,16 @@ public:
         int frameIndex,
         RenderProfiler& profiler
     );
-    unsigned int GetTexture() const { return gtaoTextures[0]; }
+
+    rhi::TextureHandle GetTextureHandle() const { return m_gtaoTextures[0]; }
     void Unload();
 
 private:
-    Shader gtaoShader{ "shaders/post_process/full_screen.vert", "shaders/gtao/gtao.frag" };
-    Shader blurShader{ "shaders/post_process/full_screen.vert", "shaders/gtao/gtao_blur.frag" };
+    void EnsureShadersInitialized();
 
-    unsigned int fullscreenVao = 0;
-    unsigned int fbo = 0;
-    unsigned int gtaoTextures[2] = { 0, 0 };
+    rhi::ShaderHandle m_gtaoShader{};
+    rhi::ShaderHandle m_blurShader{};
+    rhi::TextureHandle m_gtaoTextures[2]{};
     int width = 0;
     int height = 0;
 };

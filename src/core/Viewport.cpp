@@ -1,76 +1,100 @@
 #include "core/Viewport.h"
-#include "core/Log.h"
+
+#include <algorithm>
+
+#include "rhi/RHIDevice.h"
+
+Viewport::~Viewport() {
+    Unload();
+}
+
+void Viewport::AllocateAttachments() {
+    if (!rhi::HasDevice() || width <= 0.0f || height <= 0.0f) return;
+
+    rhi::RHIDevice& device = rhi::GetDevice();
+    if (m_colorTexture) device.DestroyTexture(m_colorTexture);
+    if (m_depthTexture) device.DestroyTexture(m_depthTexture);
+
+    const uint32_t w = static_cast<uint32_t>(std::max(static_cast<int>(width), 1));
+    const uint32_t h = static_cast<uint32_t>(std::max(static_cast<int>(height), 1));
+
+    rhi::TextureDesc colorDesc{};
+    colorDesc.type = rhi::TextureType::Tex2D;
+    colorDesc.format = rhi::Format::RGBA16F;
+    colorDesc.width = w;
+    colorDesc.height = h;
+    colorDesc.mipLevels = 1;
+    colorDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    colorDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    colorDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    colorDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    colorDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    colorDesc.debugName = "Viewport_HDRColor";
+    m_colorTexture = device.CreateTexture(colorDesc);
+
+    rhi::TextureDesc depthDesc{};
+    depthDesc.type = rhi::TextureType::Tex2D;
+    depthDesc.format = rhi::Format::D24_UNORM;
+    depthDesc.width = w;
+    depthDesc.height = h;
+    depthDesc.mipLevels = 1;
+    depthDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    depthDesc.defaultSampler.minFilter = rhi::FilterMode::Nearest;
+    depthDesc.defaultSampler.magFilter = rhi::FilterMode::Nearest;
+    depthDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    depthDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+    depthDesc.debugName = "Viewport_SceneDepth";
+    m_depthTexture = device.CreateTexture(depthDesc);
+}
 
 void Viewport::Init(float w, float h) {
-    width = w; height = h;
-
-    // 1. 创建颜色贴图——渲染结果最终存在这里
-
-    glGenTextures(1, &colorTexture);
-    glBindTexture(GL_TEXTURE_2D, colorTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    // 2. 创建深度贴图——3D 场景必须有深度测试，否则前后遮挡会错乱
-    glGenTextures(1, &depthTexture);
-    glBindTexture(GL_TEXTURE_2D, depthTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height, 0,
-        GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    // 3. 创建 FBO 本身，把上面两张贴图挂上去
-    glGenFramebuffers(1, &fboID);
-    glBindFramebuffer(GL_FRAMEBUFFER, fboID);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture, 0);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTexture, 0);
-
-    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    width = w;
+    height = h;
+    AllocateAttachments();
 }
-
-Viewport::~Viewport() { Unload(); }
 
 void Viewport::Unload() {
-    if (fboID) glDeleteFramebuffers(1, &fboID);
-    if (colorTexture) glDeleteTextures(1, &colorTexture);
-    if (depthTexture) glDeleteTextures(1, &depthTexture);
-    fboID = colorTexture = depthTexture = 0;
+    if (rhi::HasDevice()) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        if (m_colorTexture) device.DestroyTexture(m_colorTexture);
+        if (m_depthTexture) device.DestroyTexture(m_depthTexture);
+    }
+    m_colorTexture = {};
+    m_depthTexture = {};
 }
 
-void Viewport::BeginRender() {
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glBindFramebuffer(GL_FRAMEBUFFER, fboID);
-    glViewport(0, 0, (int)width, (int)height);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+void Viewport::Resize(float newWidth, float newHeight) {
+    if (newWidth == width && newHeight == height) return;
+    if (newWidth <= 0.0f || newHeight <= 0.0f) return;
+
+    width = newWidth;
+    height = newHeight;
+    AllocateAttachments();
 }
 
-void Viewport::EndRender() {
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-}
+rhi::RenderingInfo Viewport::MakeRenderingInfo(rhi::LoadOp colorLoad, rhi::LoadOp depthLoad, bool includeDepth) const {
+    rhi::RenderingAttachmentDesc colorAtt{};
+    colorAtt.texture = m_colorTexture;
+    colorAtt.loadOp = colorLoad;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+    colorAtt.clearColor = { 0.0f, 0.0f, 0.0f, 1.0f };
 
-// Viewport.cpp
-void Viewport::Resize(float newWidth, float newHeight)
-{
-    if (newWidth == width && newHeight == height) return;   // 没变化就不用重建
-    if (newWidth <= 0 || newHeight <= 0) return;             // 防止面板缩到 0 时出问题
+    rhi::RenderingInfo info{};
+    info.renderArea = {
+        0, 0,
+        static_cast<uint32_t>(std::max(static_cast<int>(width), 1)),
+        static_cast<uint32_t>(std::max(static_cast<int>(height), 1))
+    };
+    info.colorAttachments = { colorAtt };
 
-    this->width = newWidth;
-    this->height = newHeight;
-
-    // 重新设置颜色贴图大小
-    glBindTexture(GL_TEXTURE_2D, colorTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_FLOAT, nullptr);
-
-    // 重新设置深度贴图大小
-    glBindTexture(GL_TEXTURE_2D, depthTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
-
-    // 不需要重新创建 FBO 本身，贴图尺寸变了之后 FBO 自动适配新尺寸
+    if (includeDepth && m_depthTexture.IsValid()) {
+        rhi::RenderingAttachmentDesc depthAtt{};
+        depthAtt.texture = m_depthTexture;
+        depthAtt.loadOp = depthLoad;
+        depthAtt.storeOp = rhi::StoreOp::Store;
+        depthAtt.clearDepth = 1.0f;
+        info.hasDepthAttachment = true;
+        info.depthAttachment = depthAtt;
+    }
+    return info;
 }

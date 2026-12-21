@@ -5,6 +5,8 @@
 #include <glm/glm.hpp>
 #include "renderer/LUT.h"
 #include "renderer/Shader.h"
+#include "rhi/RHITypes.h"
+
 class Camera;
 class Editor;
 class RenderProfiler;
@@ -59,7 +61,10 @@ struct SkyAtmosphereParams {
 
 class SkyAtmosphere {
 public:
+    ~SkyAtmosphere();
+
     void Load(Window& window, const SunLight& sunLight);
+    void RefreshLUTsIfDirty(const SunLight& sunLight);
     void Render(Camera& camera, RenderProfiler& profiler, const SunLight& sunLight, bool outputLinear, bool useSceneShadow);
     void Unload();
     void RenderEditor(Editor& editor);
@@ -76,11 +81,12 @@ public:
 
     void RenderAerialPerspectiveVolume(Camera& camera, const SunLight& sunLight);
     void BindAerialPerspectiveVolume(unsigned int slot) const;
+    rhi::TextureHandle GetAerialPerspectiveTexture() const { return m_aerialPerspectiveTexture; }
 
-    unsigned int shadowTexture = 0;
+    rhi::TextureHandle shadowTextureHandle{};
     glm::mat4 shadowViewProjection = glm::mat4(1.0f);
 
-    unsigned int cloudShadowTexture = 0;
+    rhi::TextureHandle cloudShadowTextureHandle{};
     glm::mat4 cloudShadowViewProjections[2] = { glm::mat4(1.0f), glm::mat4(1.0f) };
     float cloudShadowDepthRange = 1.0f;
     float cloudShadowStrength = 0.0f;
@@ -89,15 +95,18 @@ private:
     LUT* GetLUT(const std::string& name);
     const LUT* GetLUT(const std::string& name) const;
     bool RenderLUT(LUT& lut, Shader& shader, const std::function<void(Shader&)>& configure);
-    void RenderFullscreenTriangle();
+    void EnsureDummyShadowResources();
 
     std::vector<LUT> luts;
-    unsigned int lut_framebuffer = 0;
     bool parametersDirty = true;
 
     void AllocateAerialPerspectiveVolume();
+    void DestroyAerialPerspectiveVolume();
 
-    unsigned int aerialPerspectiveTexture = 0;
-    unsigned int aerialPerspectiveFramebuffer = 0;
+    rhi::TextureHandle m_aerialPerspectiveTexture{};
+    std::vector<rhi::TextureViewHandle> m_aerialPerspectiveSliceViews;
     int allocatedAerialPerspectiveSize = 0;
+
+    rhi::TextureHandle m_dummyShadowDepth{};
+    rhi::TextureHandle m_dummyCloudShadowArray{};
 };
