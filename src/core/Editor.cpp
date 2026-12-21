@@ -15,6 +15,7 @@
 
 #include "core/Log.h"
 #include "core/Window.h"
+#include "rhi/RHIDevice.h"
 
 #include "renderer/GTAO.h"
 #include "renderer/Camera.h"
@@ -172,8 +173,9 @@ void Editor::BeginPostProcess(PostProcess& postProcess) {
 void Editor::BeginCapture(Capture& capture) {
 	if (ImGui::CollapsingHeader("Capture")) {
 		ImGui::PushID("Capture");
-		GLint maxTextureSize = 0;
-		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+		const int maxTextureSize = rhi::HasDevice()
+			? static_cast<int>(rhi::GetDevice().GetCapabilities().maxTextureDimension2D)
+			: 16384;
 		ImGui::InputInt("Width", &capture.width); ImGui::InputInt("Height", &capture.height);
 		capture.width = std::clamp(capture.width, 1, maxTextureSize); capture.height = std::clamp(capture.height, 1, maxTextureSize);
 		ImGui::InputText("Output Directory", capture.outputDirectory, sizeof(capture.outputDirectory));

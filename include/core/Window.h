@@ -10,7 +10,7 @@ class Camera;
 
 class Window {
 public:
-    void Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title);
+    void Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title, bool visible = true);
     ~Window();
 
     void Update();
@@ -44,6 +44,7 @@ private:
     double last_time = 0.0f;
 
     GLFWwindow* glfw_window = nullptr;
+    bool is_visible = true;
     int width = 0, height = 0;
     std::string title;
     Camera* camera = nullptr;

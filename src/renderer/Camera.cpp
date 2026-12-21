@@ -1,6 +1,4 @@
 // Camera.cpp
-#include "core/opengl.h"
-
 #include <GLFW/glfw3.h>
 
 #include "renderer/Camera.h"

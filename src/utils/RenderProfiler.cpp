@@ -1,29 +1,28 @@
 #include "utils/RenderProfiler.h"
 
-#include "core/opengl.h"
-
 #include <algorithm>
 #include <limits>
+
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
 
 namespace {
 constexpr std::size_t HistorySize = 120;
 }
 
-void RenderProfiler::BeginFrame()
-{
+void RenderProfiler::BeginFrame() {
     PollGpuQueries();
-    if (!enabled || paused) return;
+    if (!enabled || paused || !rhi::HasDevice()) return;
 
     for (auto& entry : records) entry.second.frameCpuMs = 0.0;
     frameStart = Clock::now();
     frameStartQuery = AcquireQuery();
     frameEndQuery = AcquireQuery();
-    glQueryCounter(frameStartQuery, GL_TIMESTAMP);
+    rhi::GetDevice().GetImmediateCommandList().WriteTimestamp(frameStartQuery);
     frameOpen = true;
 }
 
-void RenderProfiler::EndFrame()
-{
+void RenderProfiler::EndFrame() {
     if (!frameOpen) return;
 
     frameCpuMs = std::chrono::duration<double, std::milli>(Clock::now() - frameStart).count();
@@ -40,36 +39,38 @@ void RenderProfiler::EndFrame()
         record.frameCpuMs = 0.0;
     }
 
-    glQueryCounter(frameEndQuery, GL_TIMESTAMP);
+    if (rhi::HasDevice()) {
+        rhi::GetDevice().GetImmediateCommandList().WriteTimestamp(frameEndQuery);
+    }
     if (!discardCurrentFrame) GetOrCreateRecord("Top-level GPU").pendingQueries++;
     pendingQueries.push_back({ frameStartQuery, frameEndQuery, "Top-level GPU", discardCurrentFrame });
-    frameStartQuery = 0;
-    frameEndQuery = 0;
+    frameStartQuery = {};
+    frameEndQuery = {};
     frameOpen = false;
     discardCurrentFrame = false;
 }
 
-RenderProfiler::ScopeToken RenderProfiler::BeginPass(const char* name)
-{
+RenderProfiler::ScopeToken RenderProfiler::BeginPass(const char* name) {
     ScopeToken token;
-    if (!enabled || paused || name == nullptr || *name == '\0') return token;
+    if (!enabled || paused || name == nullptr || *name == '\0' || !rhi::HasDevice()) return token;
 
     token.name = scopeStack.empty() ? name : scopeStack.back() + "/" + name;
     scopeStack.push_back(token.name);
     token.cpuStart = Clock::now();
     token.startQuery = AcquireQuery();
     token.endQuery = AcquireQuery();
-    glQueryCounter(token.startQuery, GL_TIMESTAMP);
+    rhi::GetDevice().GetImmediateCommandList().WriteTimestamp(token.startQuery);
     token.active = true;
     GetOrCreateRecord(token.name).pendingQueries++;
     return token;
 }
 
-void RenderProfiler::EndPass(ScopeToken& token)
-{
+void RenderProfiler::EndPass(ScopeToken& token) {
     if (!token.active) return;
 
-    glQueryCounter(token.endQuery, GL_TIMESTAMP);
+    if (rhi::HasDevice()) {
+        rhi::GetDevice().GetImmediateCommandList().WriteTimestamp(token.endQuery);
+    }
     const double cpuMs = std::chrono::duration<double, std::milli>(Clock::now() - token.cpuStart).count();
     Record& record = GetOrCreateRecord(token.name);
     record.frameCpuMs += cpuMs;
@@ -87,49 +88,41 @@ void RenderProfiler::EndPass(ScopeToken& token)
     token.active = false;
 }
 
-void RenderProfiler::SetEnabled(bool value)
-{
+void RenderProfiler::SetEnabled(bool value) {
     if (enabled == value) return;
     enabled = value;
 }
 
-void RenderProfiler::SetPaused(bool value)
-{
+void RenderProfiler::SetPaused(bool value) {
     if (paused == value) return;
     paused = value;
 }
 
-unsigned int RenderProfiler::AcquireQuery()
-{
+rhi::QueryHandle RenderProfiler::AcquireQuery() {
     if (!freeQueries.empty()) {
-        const unsigned int query = freeQueries.back();
+        const rhi::QueryHandle query = freeQueries.back();
         freeQueries.pop_back();
         return query;
     }
-    unsigned int query = 0;
-    glGenQueries(1, &query);
-    return query;
+    return rhi::GetDevice().CreateTimestampQuery();
 }
 
-void RenderProfiler::ReleaseQuery(unsigned int query)
-{
-    if (query != 0) freeQueries.push_back(query);
+void RenderProfiler::ReleaseQuery(rhi::QueryHandle query) {
+    if (query.IsValid()) freeQueries.push_back(query);
 }
 
-void RenderProfiler::PollGpuQueries()
-{
+void RenderProfiler::PollGpuQueries() {
+    if (!rhi::HasDevice()) return;
+    rhi::RHIDevice& device = rhi::GetDevice();
+
     for (auto it = pendingQueries.begin(); it != pendingQueries.end();) {
-        GLint available = GL_FALSE;
-        glGetQueryObjectiv(it->end, GL_QUERY_RESULT_AVAILABLE, &available);
-        if (available == GL_FALSE) {
+        uint64_t endNs = 0;
+        if (!device.TryGetTimestampResult(it->end, endNs)) {
             ++it;
             continue;
         }
-
-        GLuint64 start = 0;
-        GLuint64 end = 0;
-        glGetQueryObjectui64v(it->start, GL_QUERY_RESULT, &start);
-        glGetQueryObjectui64v(it->end, GL_QUERY_RESULT, &end);
+        uint64_t startNs = 0;
+        device.TryGetTimestampResult(it->start, startNs);
 
         if (it->discard) {
             ReleaseQuery(it->start);
@@ -137,7 +130,7 @@ void RenderProfiler::PollGpuQueries()
             it = pendingQueries.erase(it);
             continue;
         }
-        const double gpuMs = end >= start ? static_cast<double>(end - start) / 1000000.0 : 0.0;
+        const double gpuMs = endNs >= startNs ? static_cast<double>(endNs - startNs) / 1000000.0 : 0.0;
 
         Record& record = GetOrCreateRecord(it->passName);
         record.latestGpuMs = gpuMs;
@@ -155,21 +148,18 @@ void RenderProfiler::PollGpuQueries()
     }
 }
 
-RenderProfiler::Record& RenderProfiler::GetOrCreateRecord(const std::string& name)
-{
+RenderProfiler::Record& RenderProfiler::GetOrCreateRecord(const std::string& name) {
     auto result = records.emplace(name, Record{});
     if (result.second) result.first->second.name = name;
     return result.first->second;
 }
 
-void RenderProfiler::PushHistory(std::deque<float>& history, float value)
-{
+void RenderProfiler::PushHistory(std::deque<float>& history, float value) {
     history.push_back(value);
     if (history.size() > HistorySize) history.pop_front();
 }
 
-std::vector<RenderProfiler::PassStats> RenderProfiler::GetStats() const
-{
+std::vector<RenderProfiler::PassStats> RenderProfiler::GetStats() const {
     std::vector<PassStats> result;
     result.reserve(records.size());
     for (const auto& entry : records) {
@@ -195,23 +185,20 @@ std::vector<RenderProfiler::PassStats> RenderProfiler::GetStats() const
     return result;
 }
 
-double RenderProfiler::GetAverageFrameCpuMs() const
-{
+double RenderProfiler::GetAverageFrameCpuMs() const {
     if (frameCpuHistory.empty()) return 0.0;
     double total = 0.0;
     for (float value : frameCpuHistory) total += value;
     return total / static_cast<double>(frameCpuHistory.size());
 }
 
-double RenderProfiler::GetAverageFrameGpuMs() const
-{
+double RenderProfiler::GetAverageFrameGpuMs() const {
     const auto found = records.find("Top-level GPU");
     if (found == records.end() || found->second.gpuSamples == 0) return 0.0;
     return found->second.gpuTotalMs / static_cast<double>(found->second.gpuSamples);
 }
 
-void RenderProfiler::Reset()
-{
+void RenderProfiler::Reset() {
     records.clear();
     for (PendingQuery& pending : pendingQueries) pending.discard = true;
     discardCurrentFrame = frameOpen;
@@ -220,8 +207,7 @@ void RenderProfiler::Reset()
     frameCpuHistory.clear();
 }
 
-void RenderProfiler::ResetFrameHistory()
-{
+void RenderProfiler::ResetFrameHistory() {
     for (auto it = records.begin(); it != records.end();) {
         if (it->first.rfind("One-time/", 0) == 0) ++it;
         else it = records.erase(it);
@@ -236,30 +222,31 @@ void RenderProfiler::ResetFrameHistory()
     frameCpuHistory.clear();
 }
 
-void RenderProfiler::Shutdown()
-{
-    std::vector<unsigned int> queries = freeQueries;
-    for (const PendingQuery& pending : pendingQueries) {
-        queries.push_back(pending.start);
-        queries.push_back(pending.end);
+void RenderProfiler::Shutdown() {
+    if (rhi::HasDevice()) {
+        rhi::RHIDevice& device = rhi::GetDevice();
+        for (rhi::QueryHandle q : freeQueries) device.DestroyTimestampQuery(q);
+        for (const PendingQuery& pending : pendingQueries) {
+            device.DestroyTimestampQuery(pending.start);
+            device.DestroyTimestampQuery(pending.end);
+        }
+        if (frameStartQuery) device.DestroyTimestampQuery(frameStartQuery);
+        if (frameEndQuery) device.DestroyTimestampQuery(frameEndQuery);
     }
-    if (!queries.empty()) glDeleteQueries(static_cast<GLsizei>(queries.size()), queries.data());
     freeQueries.clear();
     pendingQueries.clear();
     scopeStack.clear();
     records.clear();
-    frameStartQuery = 0;
-    frameEndQuery = 0;
+    frameStartQuery = {};
+    frameEndQuery = {};
     frameCpuHistory.clear();
     frameOpen = false;
 }
 
 RenderProfileScope::RenderProfileScope(RenderProfiler& profiler, const char* name)
-    : profiler(profiler), token(profiler.BeginPass(name))
-{
+    : profiler(profiler), token(profiler.BeginPass(name)) {
 }
 
-RenderProfileScope::~RenderProfileScope()
-{
+RenderProfileScope::~RenderProfileScope() {
     profiler.EndPass(token);
 }

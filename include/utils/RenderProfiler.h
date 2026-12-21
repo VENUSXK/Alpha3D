@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rhi/RHITypes.h"
+
 class RenderProfiler
 {
 public:
@@ -72,8 +74,8 @@ private:
 
     struct PendingQuery
     {
-        unsigned int start = 0;
-        unsigned int end = 0;
+        rhi::QueryHandle start{};
+        rhi::QueryHandle end{};
         std::string passName;
         bool discard = false;
     };
@@ -82,15 +84,15 @@ private:
     {
         std::string name;
         Clock::time_point cpuStart;
-        unsigned int startQuery = 0;
-        unsigned int endQuery = 0;
+        rhi::QueryHandle startQuery{};
+        rhi::QueryHandle endQuery{};
         bool active = false;
     };
 
     ScopeToken BeginPass(const char* name);
     void EndPass(ScopeToken& token);
-    unsigned int AcquireQuery();
-    void ReleaseQuery(unsigned int query);
+    rhi::QueryHandle AcquireQuery();
+    void ReleaseQuery(rhi::QueryHandle query);
     void PollGpuQueries();
     Record& GetOrCreateRecord(const std::string& name);
     static void PushHistory(std::deque<float>& history, float value);
@@ -102,13 +104,13 @@ private:
     Clock::time_point frameStart{};
     double frameCpuMs = 0.0;
     double frameGpuMs = 0.0;
-    unsigned int frameStartQuery = 0;
-    unsigned int frameEndQuery = 0;
+    rhi::QueryHandle frameStartQuery{};
+    rhi::QueryHandle frameEndQuery{};
     std::deque<float> frameCpuHistory;
     std::vector<std::string> scopeStack;
     std::unordered_map<std::string, Record> records;
     std::deque<PendingQuery> pendingQueries;
-    std::vector<unsigned int> freeQueries;
+    std::vector<rhi::QueryHandle> freeQueries;
 };
 
 class RenderProfileScope

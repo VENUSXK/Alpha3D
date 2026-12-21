@@ -1,5 +1,10 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
-#include "core/opengl.h"
 #include "core/Window.h"
 #include "core/Log.h"
 
@@ -39,7 +44,6 @@ void Window::framebuffer_size_callback(GLFWwindow* glfw_window, int width, int h
     window->height = height;
 
     if (window->ResizeCallback) window->ResizeCallback(width, height);
-    glViewport(0, 0, window->width, window->height);
 }
 
 void processInput(Window* window)
@@ -85,7 +89,7 @@ GLFWmonitor* Window::FindMonitorContainingPoint(int x, int y, int* monitorIndex)
     return nullptr;
 }
 
-void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title) {
+void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title, bool visible) {
 
     // set window properties
     
@@ -94,10 +98,12 @@ void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY,
     this->width = width;
     this->height = height;
     this->title = title;
+    this->is_visible = visible;
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
 
     //glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
 
@@ -169,38 +175,40 @@ void Window::Destroy()
         return;
     }
 
-    int windowX = 0;
-    int windowY = 0;
-    int windowWidth = 0;
-    int windowHeight = 0;
-    glfwGetWindowPos(glfw_window, &windowX, &windowY);
-    glfwGetWindowSize(glfw_window, &windowWidth, &windowHeight);
+    if (is_visible) {
+        int windowX = 0;
+        int windowY = 0;
+        int windowWidth = 0;
+        int windowHeight = 0;
+        glfwGetWindowPos(glfw_window, &windowX, &windowY);
+        glfwGetWindowSize(glfw_window, &windowWidth, &windowHeight);
 
-    const int windowCenterX = windowX + windowWidth / 2;
-    const int windowCenterY = windowY + windowHeight / 2;
-    GLFWmonitor* lastMonitor = FindMonitorContainingPoint(windowCenterX, windowCenterY);
+        const int windowCenterX = windowX + windowWidth / 2;
+        const int windowCenterY = windowY + windowHeight / 2;
+        GLFWmonitor* lastMonitor = FindMonitorContainingPoint(windowCenterX, windowCenterY);
 
-    if (lastMonitor) {
-        int monitorX = 0;
-        int monitorY = 0;
-        glfwGetMonitorPos(lastMonitor, &monitorX, &monitorY);
+        if (lastMonitor) {
+            int monitorX = 0;
+            int monitorY = 0;
+            glfwGetMonitorPos(lastMonitor, &monitorX, &monitorY);
 
-        const GLFWvidmode* videoMode = glfwGetVideoMode(lastMonitor);
-        if (videoMode) {
-            WindowConfig& windowConfig = Config::Get().window;
-            windowConfig.monitorCenterX = monitorX + videoMode->width / 2;
-            windowConfig.monitorCenterY = monitorY + videoMode->height / 2;
-            windowConfig.hasMonitorCenter = true;
+            const GLFWvidmode* videoMode = glfwGetVideoMode(lastMonitor);
+            if (videoMode) {
+                WindowConfig& windowConfig = Config::Get().window;
+                windowConfig.monitorCenterX = monitorX + videoMode->width / 2;
+                windowConfig.monitorCenterY = monitorY + videoMode->height / 2;
+                windowConfig.hasMonitorCenter = true;
 
-            LOG_INFO(
-                "Saving monitor center ({}, {}).",
-                windowConfig.monitorCenterX,
-                windowConfig.monitorCenterY
-            );
+                LOG_INFO(
+                    "Saving monitor center ({}, {}).",
+                    windowConfig.monitorCenterX,
+                    windowConfig.monitorCenterY
+                );
+            }
         }
-    }
 
-    Config::Save("config/engine.toml");
+        Config::Save("config/engine.toml");
+    }
 
     glfwDestroyWindow(glfw_window);
     glfw_window = nullptr;
