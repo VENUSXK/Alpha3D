@@ -40,6 +40,12 @@
     <Filter Include="Headers\Utils">
       <UniqueIdentifier>{39925d7a-578d-49c7-84d7-67a2cb1a6e0d}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Headers\RHI">
+      <UniqueIdentifier>{7b4f1f89-61e3-4449-9a0b-3e9d63f1e511}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source\RHI">
+      <UniqueIdentifier>{c1f355c2-5023-49b8-9f1f-0c87c79850b2}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source\Core">
       <UniqueIdentifier>{606214f8-cf63-48aa-948c-696f1d855621}</UniqueIdentifier>
     </Filter>
@@ -131,6 +137,12 @@
     </ClCompile>
     <ClCompile Include="src\utils\RenderProfiler.cpp">
       <Filter>Source\Utils</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\opengl\GLDevice.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\opengl\GLCommandList.cpp">
+      <Filter>Source\RHI</Filter>
     </ClCompile>
     <ClCompile Include="src\core\Log.cpp">
       <Filter>Source\Core</Filter>
@@ -339,6 +351,27 @@
     </ClInclude>
     <ClInclude Include="include\utils\RenderProfiler.h">
       <Filter>Headers\Utils</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rhi\RHITypes.h">
+      <Filter>Headers\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rhi\RHIResources.h">
+      <Filter>Headers\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rhi\RHICommandList.h">
+      <Filter>Headers\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="include\rhi\RHIDevice.h">
+      <Filter>Headers\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\opengl\GLConversions.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\opengl\GLDevice.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\opengl\GLCommandList.h">
+      <Filter>Source\RHI</Filter>
     </ClInclude>
     <ClInclude Include="include\components\SkyAtmosphere.h">
       <Filter>Headers\Components</Filter>

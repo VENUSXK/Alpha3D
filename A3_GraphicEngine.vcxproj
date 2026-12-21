@@ -40,6 +40,8 @@
     <ClCompile Include="src\renderer\Texture.cpp" />
     <ClCompile Include="src\components\SkyAtmosphere.cpp" />
     <ClCompile Include="src\components\VolumetricCloud.cpp" />
+    <ClCompile Include="src\rhi\opengl\GLCommandList.cpp" />
+    <ClCompile Include="src\rhi\opengl\GLDevice.cpp" />
     <ClCompile Include="src\scene\GameObject.cpp" />
     <ClCompile Include="src\scene\Scene.cpp" />
     <ClCompile Include="src\utils\RenderProfiler.cpp" />
@@ -110,6 +112,13 @@
     <ClInclude Include="include\renderer\Texture.h" />
     <ClInclude Include="include\components\SkyAtmosphere.h" />
     <ClInclude Include="include\components\VolumetricCloud.h" />
+    <ClInclude Include="include\rhi\RHICommandList.h" />
+    <ClInclude Include="include\rhi\RHIDevice.h" />
+    <ClInclude Include="include\rhi\RHIResources.h" />
+    <ClInclude Include="include\rhi\RHITypes.h" />
+    <ClInclude Include="src\rhi\opengl\GLCommandList.h" />
+    <ClInclude Include="src\rhi\opengl\GLConversions.h" />
+    <ClInclude Include="src\rhi\opengl\GLDevice.h" />
     <ClInclude Include="include\utils\RenderProfiler.h" />
     <ClInclude Include="include\utils\Transform.h" />
     <ClInclude Include="include\scene\GameObject.h" />
