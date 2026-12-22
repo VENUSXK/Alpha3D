@@ -1,5 +1,12 @@
 #include "components/SunLight.h"
 #include "renderer/LUT.h"
+#include <cmath>
+
+static float WrapDegrees180(float deg) {
+    deg = std::fmod(deg + 180.0f, 360.0f);
+    if (deg < 0.0f) deg += 360.0f;
+    return deg - 180.0f;
+}
 
 static glm::vec2 TransmittanceParamsToUv(float viewRadius, float zenithCos, float planetRadius, float atmosphereRadius) {
     float atmosphereHeight = glm::sqrt(glm::max(atmosphereRadius * atmosphereRadius - planetRadius * planetRadius, 0.0f));
@@ -16,23 +23,56 @@ SunLight::SunLight() { UpdateDirection(); }
 
 void SunLight::UpdateDirection() {
     latitude = glm::clamp(latitude, -90.0f, 90.0f);
-    float longitudeRadians = glm::radians(longitude);
-    float latitudeRadians = glm::radians(latitude);
-    direction = glm::normalize(glm::vec3(cos(latitudeRadians) * cos(longitudeRadians), sin(latitudeRadians), cos(latitudeRadians) * sin(longitudeRadians)));
+    orbitAzimuth = WrapDegrees180(longitude);
+    orbitAngle = latitude;
+    if (orbitAngle < 0.0f) orbitAngle += 360.0f;
+    ApplyOrbitAngle();
+}
+
+void SunLight::ApplyOrbitAngle() {
+    orbitAngle = std::fmod(orbitAngle, 360.0f);
+    if (orbitAngle < 0.0f) orbitAngle += 360.0f;
+    orbitAzimuth = WrapDegrees180(orbitAzimuth);
+
+    const float angleRad = glm::radians(orbitAngle);
+    const float azimRad = glm::radians(orbitAzimuth);
+    const float cosA = std::cos(angleRad);
+    const float sinA = std::sin(angleRad);
+
+    // Smooth 360-deg vertical orbit: rises from bottom horizon (0 deg) -> zenith (90 deg)
+    // -> opposite sunset (180 deg) -> midnight nadir (270 deg) while Moon rises opposite!
+    direction = glm::normalize(glm::vec3(
+        cosA * std::cos(azimRad),
+        sinA,
+        cosA * std::sin(azimRad)
+    ));
+
+    latitude = glm::degrees(std::asin(glm::clamp(sinA, -1.0f, 1.0f)));
+    longitude = WrapDegrees180(cosA >= 0.0f ? orbitAzimuth : (orbitAzimuth + 180.0f));
 
     if (lockMoonOppositeSun) {
-        moonLongitude = longitude + 180.0f;
-        if (moonLongitude > 180.0f) moonLongitude -= 360.0f;
-        if (moonLongitude < -180.0f) moonLongitude += 360.0f;
+        moonLongitude = WrapDegrees180(longitude + 180.0f);
         moonLatitude = -latitude;
         moonDirection = -direction;
     } else {
         moonLatitude = glm::clamp(moonLatitude, -90.0f, 90.0f);
-        float moonLonRad = glm::radians(moonLongitude);
-        float moonLatRad = glm::radians(moonLatitude);
-        moonDirection = glm::normalize(glm::vec3(cos(moonLatRad) * cos(moonLonRad), sin(moonLatRad), cos(moonLatRad) * sin(moonLonRad)));
+        const float moonLonRad = glm::radians(moonLongitude);
+        const float moonLatRad = glm::radians(moonLatitude);
+        moonDirection = glm::normalize(glm::vec3(
+            std::cos(moonLatRad) * std::cos(moonLonRad),
+            std::sin(moonLatRad),
+            std::cos(moonLatRad) * std::sin(moonLonRad)
+        ));
     }
     MarkColorDirty();
+}
+
+bool SunLight::UpdateCycle(float deltaTime) {
+    if (!autoCycle || deltaTime <= 0.0f) return false;
+    const float clampedDt = glm::min(deltaTime, 0.1f);
+    orbitAngle += cycleSpeedDegPerSec * clampedDt;
+    ApplyOrbitAngle();
+    return true;
 }
 
 float SunLight::ComputeGroundIntersectionAngle(float altitude, float planetRadius) {

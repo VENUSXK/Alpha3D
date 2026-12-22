@@ -20,10 +20,12 @@ public:
     float taaVarianceGamma = 1.25f;
 
     bool enableBloom = true;
-    float bloomThreshold = 1.2f;
+    float bloomThreshold = 1.15f;
     float bloomSoftKnee = 0.5f;
-    float bloomIntensity = 0.08f;
-    float bloomFilterRadius = 0.005f;
+    float bloomIntensity = 0.30f;
+    float bloomFilterRadius = 0.006f;
+    float bloomScatter = 0.72f;
+    float bloomMaxBrightness = 32.0f;
 
     PostProcess();
     ~PostProcess();
@@ -49,7 +51,7 @@ public:
     );
 
 private:
-    static constexpr int BLOOM_MIP_COUNT = 5;
+    static constexpr int BLOOM_MIP_COUNT = 7;
     void EnsureShadersInitialized();
     void EnsureTAAHistoryTextures(int width, int height);
 
@@ -57,6 +59,7 @@ private:
     rhi::ShaderHandle m_taaShader{};
     rhi::ShaderHandle m_bloomDownsampleShader{};
     rhi::ShaderHandle m_bloomUpsampleShader{};
+    rhi::BufferHandle m_taaUbo{};
 
     // Persistent ping-pong history imported into RenderGraph each frame
     rhi::TextureHandle m_taaHistory[2]{};

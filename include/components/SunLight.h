@@ -13,6 +13,9 @@ public:
     glm::vec3 baseColor = glm::vec3(1.0f);
     glm::vec3 color = glm::vec3(1.0f);
     float intensity = 10.0f;
+    float diskAngularRadiusDeg = 0.85f;
+    float diskIntensity = 60.0f;
+    float haloIntensity = 0.35f;
     bool usePCSS = true;
     float shadowLightSize = 0.01f;
     // Elevation angle (radians, <= 0) at which a ray from observerHeight intersects Earth's ground.
@@ -28,7 +31,15 @@ public:
     glm::vec3 moonColor = glm::vec3(0.0f);
     float moonIntensity = 1.0f;
 
+    // Automatic Day/Night vertical orbital cycle (Sun rises from bottom -> zenith -> sets -> Moon rises)
+    bool autoCycle = true;
+    float cycleSpeedDegPerSec = 0.5f;
+    float orbitAzimuth = 100.0f;
+    float orbitAngle = 33.4f;
+
     void UpdateDirection();
+    void ApplyOrbitAngle();
+    bool UpdateCycle(float deltaTime);
     void MarkColorDirty() { colorDirty = true; }
     static float ComputeGroundIntersectionAngle(float altitude, float planetRadius);
     glm::vec3 SampleColorForDirection(const LUT& transmittanceLUT, const glm::vec3& lightDir, const glm::vec3& tint, float altitude, float planetRadius, float atmosphereRadius, float* outGroundIntersectionAngle = nullptr) const;

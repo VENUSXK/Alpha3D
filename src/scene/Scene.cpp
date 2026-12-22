@@ -14,7 +14,7 @@
 #include "renderer/IBL.h"
 #include "renderer/Model.h"
 #include "renderer/PostProcess.h"
-#include "renderer/Shader.h"
+#include "renderer/SceneUniforms.h"
 #include "renderer/ShaderBindings.h"
 #include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
@@ -36,6 +36,39 @@ void Scene::Clear() {
 }
 
 void Scene::Load(Window& window) {
+    rhi::RHIDevice& device = rhi::GetDevice();
+
+    if (!m_shadowShader) {
+        m_shadowShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("shadow/shadow", "Scene_Shadow")
+        );
+    }
+    if (!m_pbrShader) {
+        m_pbrShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("pbr/pbr_ibl_test", "Scene_PBR_Main")
+        );
+    }
+    if (!m_depthPrepassShader) {
+        m_depthPrepassShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("gtao/depth_prepass", "Scene_DepthPrepass")
+        );
+    }
+
+    auto ensureUbo = [&](rhi::BufferHandle& handle, std::size_t size, const char* debugName) {
+        if (!handle) {
+            rhi::BufferDesc desc{};
+            desc.size = size;
+            desc.usage = rhi::BufferUsage::Uniform;
+            desc.memoryUsage = rhi::MemoryUsage::HostVisible;
+            desc.debugName = debugName;
+            handle = device.CreateBuffer(desc);
+        }
+    };
+    ensureUbo(m_shadowPassUbo, sizeof(ShadowPassUBO), "Scene_ShadowPassUBO");
+    ensureUbo(m_sceneFrameUbo, sizeof(SceneFrameUBO), "Scene_FrameUBO");
+    ensureUbo(m_customMaterialUbo, sizeof(MeshMaterialUBO), "Scene_CustomMaterialUBO");
+    ensureUbo(m_depthPrepassUbo, 2 * sizeof(glm::mat4), "Scene_DepthPrepassUBO");
+
     if (!atmosphere) atmosphere = std::make_unique<SkyAtmosphere>();
     if (!volumetric_cloud) volumetric_cloud = std::make_unique<VolumetricCloud>();
     if (!terrain) terrain = std::make_unique<Terrain>();
@@ -46,7 +79,7 @@ void Scene::Load(Window& window) {
 
     // Import the Blender layout as one object with the chosen scene transform.
     testModel = std::make_unique<Model>("assets/models/models.glb");
-    testObject = &AddGameObject("models", testModel.get(), &testShader);
+    testObject = &AddGameObject("models", testModel.get(), m_pbrShader);
     testObject->SetPosition(glm::vec3(0.0f, 0.0f, 0.0f));
     testObject->SetRotation(glm::vec3(0.0f, -204.0f, 0.0f));
     testObject->SetScale(10.0f);
@@ -58,7 +91,6 @@ void Scene::Load(Window& window) {
         const glm::vec3 localRight = glm::normalize(nodeRot * glm::vec3(1.0f, 0.0f, 0.0f));
         const glm::vec3 localUp = glm::normalize(nodeRot * glm::vec3(0.0f, 1.0f, 0.0f));
         const glm::vec3 localDir = glm::normalize(nodeRot * glm::vec3(0.0f, 0.0f, 1.0f));
-        // Center of the tube triangles masked by flood_lights_emissive_1k in models.glb.
         const glm::vec3 tubeCenter(-0.00148602f, 0.0f, 0.0f);
         const glm::vec3 localPos = nodeT + nodeRot * (tubeCenter * nodeS);
 
@@ -85,27 +117,54 @@ void Scene::Load(Window& window) {
     addFloodLight("Flood Light (Double 2)", glm::vec3(-4.311410f, 2.936426f, -3.881279f), glm::quat(0.946713f,  0.024908f,  0.320907f, -0.011524f), 2.0f,      glm::vec3(0.45f, 0.78f, 1.0f));
 
     // Dedicated PCF compare sampler for dual raw + hardware-PCF binding of SpotShadow Tex2DArray
-    rhi::SamplerDesc sampDesc{};
-    sampDesc.minFilter = rhi::FilterMode::Linear;
-    sampDesc.magFilter = rhi::FilterMode::Linear;
-    sampDesc.addressU = rhi::AddressMode::ClampToEdge;
-    sampDesc.addressV = rhi::AddressMode::ClampToEdge;
-    sampDesc.compareEnable = true;
-    sampDesc.compareOp = rhi::CompareOp::LessEqual;
-    sampDesc.debugName = "Scene_SpotCompareSampler";
-    m_spotCompareSampler = rhi::GetDevice().CreateSampler(sampDesc);
+    if (!m_spotCompareSampler) {
+        rhi::SamplerDesc sampDesc{};
+        sampDesc.minFilter = rhi::FilterMode::Linear;
+        sampDesc.magFilter = rhi::FilterMode::Linear;
+        sampDesc.addressU = rhi::AddressMode::ClampToEdge;
+        sampDesc.addressV = rhi::AddressMode::ClampToEdge;
+        sampDesc.compareEnable = true;
+        sampDesc.compareOp = rhi::CompareOp::LessEqual;
+        sampDesc.debugName = "Scene_SpotCompareSampler";
+        m_spotCompareSampler = device.CreateSampler(sampDesc);
+    }
 
-    // 1x1x1 D32F fallback so disabling all SpotLights never binds texture 0 to a shadow compare sampler
-    rhi::TextureDesc dummySpotDesc{};
-    dummySpotDesc.type = rhi::TextureType::Tex2DArray;
-    dummySpotDesc.format = rhi::Format::D32F;
-    dummySpotDesc.width = 1;
-    dummySpotDesc.height = 1;
-    dummySpotDesc.depthOrLayers = 1;
-    dummySpotDesc.mipLevels = 1;
-    dummySpotDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
-    dummySpotDesc.debugName = "Scene_DummySpotShadowDepth";
-    m_dummySpotShadowDepth = rhi::GetDevice().CreateTexture(dummySpotDesc);
+    // Type-safe dummy fallback textures for disabled features
+    if (!m_dummySpotShadowDepth) {
+        rhi::TextureDesc dummySpotDesc{};
+        dummySpotDesc.type = rhi::TextureType::Tex2DArray;
+        dummySpotDesc.format = rhi::Format::D32F;
+        dummySpotDesc.width = 1;
+        dummySpotDesc.height = 1;
+        dummySpotDesc.depthOrLayers = 1;
+        dummySpotDesc.mipLevels = 1;
+        dummySpotDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+        dummySpotDesc.debugName = "Scene_DummySpotShadowDepth";
+        m_dummySpotShadowDepth = device.CreateTexture(dummySpotDesc);
+    }
+    if (!m_dummyAerial3D) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex3D;
+        desc.format = rhi::Format::RGBA16F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depthOrLayers = 1;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled;
+        desc.debugName = "Scene_DummyAerial3D";
+        m_dummyAerial3D = device.CreateTexture(desc);
+    }
+    if (!m_dummyGTAO2D) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::RG16F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled;
+        desc.debugName = "Scene_DummyGTAO2D";
+        m_dummyGTAO2D = device.CreateTexture(desc);
+    }
 }
 
 void Scene::BuildRenderGraph(
@@ -189,7 +248,7 @@ void Scene::BuildRenderGraph(
         for (int x = 0; x < 2; ++x) {
             for (int y = 0; y < 2; ++y) {
                 for (int z = 0; z < 2; ++z) {
-                    const glm::vec4 pt = invSubVP * glm::vec4(2.0f * x - 1.0f, 2.0f * y - 1.0f, 2.0f * z - 1.0f, 1.0f);
+                    const glm::vec4 pt = invSubVP * glm::vec4(2.0f * x - 1.0f, 2.0f * y - 1.0f, static_cast<float>(z), 1.0f);
                     frustumCorners[idx] = glm::vec3(pt) / pt.w;
                     frustumCenter += frustumCorners[idx];
                     ++idx;
@@ -253,26 +312,31 @@ void Scene::BuildRenderGraph(
     terrainShadowDesc.defaultSampler.compareOp = rhi::CompareOp::LessEqual;
     const rg::RGTextureHandle rgTerrainShadow = graph.CreateTexture("SunTerrainShadow", terrainShadowDesc);
 
+    auto recordShadowDraws = [this](rhi::RHICommandList& cmd, const glm::mat4& vp, const glm::vec4& emitter) {
+        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+        cmd.SetBlendState({ false });
+        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
+        cmd.SetScissor(false);
+
+        const ShadowPassUBO passUbo{ vp, emitter };
+        rhi::GetDevice().UpdateBuffer(m_shadowPassUbo, 0, sizeof(passUbo), &passUbo);
+        cmd.BindShader(m_shadowShader);
+        cmd.BindUniformBuffer(1, m_shadowPassUbo, 0, sizeof(passUbo));
+
+        for (const auto& object : game_objects) {
+            if (object->GetName() == "cloudVolume") continue;
+            object->DrawShadow(cmd);
+        }
+        cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    };
+
     graph.AddPass(
         "Shadow/SunTerrain",
         [&](rg::RenderGraphBuilder& builder) {
             builder.SetDepthTarget(rgTerrainShadow, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
         },
-        [this, shadowViewProjection](const rg::RenderGraphContext& ctx) {
-            rhi::RHICommandList& cmd = ctx.GetCommandList();
-            cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
-            cmd.SetBlendState({ false });
-            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
-            cmd.SetScissor(false);
-
-            shadowShader.use();
-            shadowShader.setVec4("spotEmitter", glm::vec4(0.0f));
-            shadowShader.setMat4("shadowViewProjection", shadowViewProjection);
-            for (const auto& object : game_objects) {
-                if (object->GetName() == "cloudVolume") continue;
-                object->Draw(shadowShader);
-            }
-            cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+        [=](const rg::RenderGraphContext& ctx) {
+            recordShadowDraws(ctx.GetCommandList(), shadowViewProjection, glm::vec4(0.0f));
         }
     );
 
@@ -299,21 +363,8 @@ void Scene::BuildRenderGraph(
             [&](rg::RenderGraphBuilder& builder) {
                 builder.SetDepthTarget(rgSurfaceCSM, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store, 0, cascade, true);
             },
-            [this, cascadeVP](const rg::RenderGraphContext& ctx) {
-                rhi::RHICommandList& cmd = ctx.GetCommandList();
-                cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
-                cmd.SetBlendState({ false });
-                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
-                cmd.SetScissor(false);
-
-                shadowShader.use();
-                shadowShader.setVec4("spotEmitter", glm::vec4(0.0f));
-                shadowShader.setMat4("shadowViewProjection", cascadeVP);
-                for (const auto& object : game_objects) {
-                    if (object->GetName() == "cloudVolume") continue;
-                    object->Draw(shadowShader);
-                }
-                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+            [=](const rg::RenderGraphContext& ctx) {
+                recordShadowDraws(ctx.GetCommandList(), cascadeVP, glm::vec4(0.0f));
             }
         );
     }
@@ -370,25 +421,11 @@ void Scene::BuildRenderGraph(
                 [&](rg::RenderGraphBuilder& builder) {
                     builder.SetDepthTarget(rgSpotShadow, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store, 0, slot, true);
                 },
-                [this, spotVP, spotEmitter](const rg::RenderGraphContext& ctx) {
-                    rhi::RHICommandList& cmd = ctx.GetCommandList();
-                    cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
-                    cmd.SetBlendState({ false });
-                    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
-                    cmd.SetScissor(false);
-
-                    shadowShader.use();
-                    shadowShader.setMat4("shadowViewProjection", spotVP);
-                    shadowShader.setVec4("spotEmitter", spotEmitter);
-                    for (const auto& object : game_objects) {
-                        if (object->GetName() == "cloudVolume") continue;
-                        object->Draw(shadowShader);
-                    }
-                    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                [=](const rg::RenderGraphContext& ctx) {
+                    recordShadowDraws(ctx.GetCommandList(), spotVP, spotEmitter);
                 }
             );
         } else {
-            // Register disabled spotlight shadow pass against an unreferenced target so Dead-Pass Culling culls it
             rg::RGTextureDesc culledDesc = terrainShadowDesc;
             culledDesc.width = static_cast<uint32_t>(spotShadowSize);
             culledDesc.height = static_cast<uint32_t>(spotShadowSize);
@@ -445,8 +482,6 @@ void Scene::BuildRenderGraph(
 
     // =========================================================================
     // Pass Group 4: Depth Pre-Pass + Half-Res GTAO & Contact Shadows
-    // (Separated onto transient ScenePreDepth so disabling GTAO + ContactShadows
-    //  culls DepthPrePass + all 3 GTAO passes and frees ScenePreDepth!)
     // =========================================================================
     rg::RGTextureDesc sceneDepthDesc{};
     sceneDepthDesc.type = rhi::TextureType::Tex2D;
@@ -474,12 +509,19 @@ void Scene::BuildRenderGraph(
             cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
             cmd.SetScissor(false);
 
-            depthPrepassShader.use();
-            depthPrepassShader.setMat4("view", camera.GetView());
-            depthPrepassShader.setMat4("projection", camera.GetProjection());
+            struct alignas(16) DepthPrepassViewUBO {
+                glm::mat4 view;
+                glm::mat4 projection;
+            } viewUbo{ camera.GetView(), camera.GetProjection() };
+
+            rhi::GetDevice().UpdateBuffer(m_depthPrepassUbo, 0, sizeof(viewUbo), &viewUbo);
+            cmd.BindShader(m_depthPrepassShader);
+            cmd.BindUniformBuffer(1, m_depthPrepassUbo, 0, sizeof(viewUbo));
             for (const auto& object : game_objects) {
-                if (object->GetName() == "cloudVolume") continue;
-                object->Draw(depthPrepassShader);
+                if (!object->IsVisible() || !object->GetModel() || object->GetName() == "cloudVolume") continue;
+                const glm::mat4 modelMat = object->GetTransform().GetModelMatrix();
+                cmd.PushConstants(rhi::ShaderStage::Vertex, &modelMat, sizeof(modelMat));
+                object->GetModel()->DrawGeometry();
             }
             cmd.SetColorWriteMask({ true, true, true, true });
         }
@@ -594,93 +636,93 @@ void Scene::BuildRenderGraph(
             cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
             cmd.SetColorWriteMask({ true, true, true, true });
 
-            for (Shader* shader : { &terrain->terrainShader, &testShader }) {
-                shader->use();
-                shader->setInt("frameIndex", currentFrameIndex);
-                shader->setBool("useGTAO", gtao.enabled && gtaoRhi.IsValid());
-                shader->setBool("useContactShadows", gtao.enableContactShadows && gtaoRhi.IsValid() && sunDirection.y > 0.02f);
-                shader->setBool("gtaoMultiBounce", gtao.multiBounce);
-                shader->setBool("gtaoDebugView", gtao.debugView && gtao.enabled && gtaoRhi.IsValid());
-                shader->setVec2("gtaoViewportSize", glm::vec2(static_cast<float>(targetWidth), static_cast<float>(targetHeight)));
-                shader->setInt("gtaoTexture", static_cast<int>(ShaderBindings::MainPass::kGTAO));
-                shader->setBool("useSurfaceShadow", true);
-                shader->setBool("usePCSS", sunLight.usePCSS);
-                shader->setFloat("pcssLightSize", sunLight.shadowLightSize);
-                shader->setInt("surfaceShadowMap", static_cast<int>(ShaderBindings::MainPass::kSurfaceShadowCSM));
-                for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
-                    const std::string idxStr = std::to_string(c);
-                    shader->setMat4("surfaceShadowViewProjections[" + idxStr + "]", surfaceShadowMatrices[c]);
-                    shader->setFloat("surfaceShadowSplits[" + idxStr + "]", cascadeSplits[c]);
-                    shader->setFloat("surfaceShadowTexelSizes[" + idxStr + "]", surfaceShadowTexelSizes[c]);
-                    shader->setFloat("surfaceShadowDepthRanges[" + idxStr + "]", surfaceShadowDepthRanges[c]);
-                }
-                volumetric_cloud->BindAnalyticShadowUniforms(*shader, sunLight);
+            // Populate single shared SceneFrameUBO for both Terrain and PBR GameObjects
+            SceneFrameUBO frameUbo{};
+            frameUbo.view = camera.GetView();
+            frameUbo.projection = camera.GetProjection();
+            frameUbo.environmentRotation = glm::mat4(1.0f);
+            frameUbo.viewPos = camera.GetPosition();
+            frameUbo.groundIntersectionAngle = sunLight.groundIntersectionAngle;
+            frameUbo.sunDirection = sunDirection;
+            frameUbo.outputLinear = 1;
+            frameUbo.lightIntensity = sunLight.GetActiveRadiance();
+            frameUbo.useDirectionalLight = 1;
 
-                int activePointLights = 0;
-                for (const PointLight& pl : capturedPointLights) {
-                    if (!pl.enabled || pl.intensity <= 0.0f || activePointLights >= MAX_SPOT_LIGHTS) continue;
-                    const std::string idx = std::to_string(activePointLights);
-                    glm::vec3 corners[4];
-                    pl.GetCorners(corners);
-                    for (int k = 0; k < 4; ++k) {
-                        shader->setVec3("pointLightCorners[" + std::to_string(activePointLights * 4 + k) + "]", corners[k]);
-                    }
-                    const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
-                    const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
-                    shader->setVec3("pointLightPositions[" + idx + "]", pl.position);
-                    shader->setVec3("pointLightRights[" + idx + "]", glm::normalize(pl.right));
-                    shader->setVec3("pointLightUps[" + idx + "]", glm::normalize(pl.up));
-                    shader->setVec3("pointLightDirections[" + idx + "]", glm::normalize(pl.direction));
-                    shader->setVec3("pointLightBarnTan[" + idx + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
-                    shader->setVec3("pointLightColors[" + idx + "]", pl.color);
-                    shader->setFloat("pointLightIntensities[" + idx + "]", pl.intensity);
-                    shader->setFloat("pointLightRanges[" + idx + "]", pl.range);
-                    shader->setMat4("spotShadowViewProjections[" + idx + "]", spotShadowMatrices[activePointLights]);
-                    shader->setVec4("spotShadowParams[" + idx + "]", spotShadowParams[activePointLights]);
-                    ++activePointLights;
-                }
-                shader->setInt("pointLightCount", activePointLights);
-                shader->setBool("useSpotShadows", activePointLights > 0 && spotShadowRhi.IsValid());
-                shader->setInt("spotShadowMap", static_cast<int>(ShaderBindings::MainPass::kSpotShadowRaw));
-                shader->setInt("spotShadowCompare", static_cast<int>(ShaderBindings::MainPass::kSpotShadowCompare));
-                shader->setInt("penumbraLayer", penumbraLayer);
+            ibl.FillSkyIBLParams(sunLight, frameUbo.skyIBL);
+
+            frameUbo.surfaceShadow.useSurfaceShadow = 1;
+            frameUbo.surfaceShadow.usePCSS = sunLight.usePCSS ? 1 : 0;
+            frameUbo.surfaceShadow.pcssLightSize = sunLight.shadowLightSize;
+            frameUbo.surfaceShadow.frameIndex = currentFrameIndex;
+            for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
+                frameUbo.surfaceShadow.viewProjections[c] = surfaceShadowMatrices[c];
+                frameUbo.surfaceShadow.splits[c] = cascadeSplits[c];
+                frameUbo.surfaceShadow.texelSizes[c] = surfaceShadowTexelSizes[c];
+                frameUbo.surfaceShadow.depthRanges[c] = surfaceShadowDepthRanges[c];
             }
+
+            volumetric_cloud->FillAnalyticShadowParams(sunLight, frameUbo.analyticCloud);
+
+            int activePointLights = 0;
+            for (const PointLight& pl : capturedPointLights) {
+                if (!pl.enabled || pl.intensity <= 0.0f || activePointLights >= MAX_SPOT_LIGHTS) continue;
+                glm::vec3 corners[4];
+                pl.GetCorners(corners);
+                const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
+                const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
+
+                SpotLightGPU& dst = frameUbo.pointLights.lights[activePointLights];
+                dst.shadowViewProjection = spotShadowMatrices[activePointLights];
+                dst.positionAndRange = glm::vec4(pl.position, pl.range);
+                dst.rightAndIntensity = glm::vec4(glm::normalize(pl.right), pl.intensity);
+                dst.upAndPad = glm::vec4(glm::normalize(pl.up), 0.0f);
+                dst.directionAndPad = glm::vec4(glm::normalize(pl.direction), 0.0f);
+                dst.barnTanAndPad = glm::vec4(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f), 0.0f);
+                dst.colorAndPad = glm::vec4(pl.color, 0.0f);
+                dst.shadowParams = spotShadowParams[activePointLights];
+                for (int k = 0; k < 4; ++k) {
+                    dst.corners[k] = glm::vec4(corners[k], 0.0f);
+                }
+                ++activePointLights;
+            }
+            frameUbo.pointLights.pointLightCount = activePointLights;
+            frameUbo.pointLights.useSpotShadows = (activePointLights > 0 && spotShadowRhi.IsValid()) ? 1 : 0;
+            frameUbo.pointLights.penumbraLayer = penumbraLayer;
+            frameUbo.pointLights.frameIndex = currentFrameIndex;
+
+            frameUbo.gtao.viewportSize = glm::vec2(static_cast<float>(targetWidth), static_cast<float>(targetHeight));
+            frameUbo.gtao.useGTAO = (gtao.enabled && gtaoRhi.IsValid()) ? 1 : 0;
+            frameUbo.gtao.useContactShadows = (gtao.enableContactShadows && gtaoRhi.IsValid() && sunDirection.y > 0.02f) ? 1 : 0;
+            frameUbo.gtao.multiBounce = gtao.multiBounce ? 1 : 0;
+            frameUbo.gtao.debugView = (gtao.debugView && gtao.enabled && gtaoRhi.IsValid()) ? 1 : 0;
+
+            const bool applyAP = wantAerialPerspective && aerialRhi.IsValid();
+            frameUbo.aerial.viewportSize = glm::vec2(static_cast<float>(targetWidth), static_cast<float>(targetHeight));
+            frameUbo.aerial.maxDistance = atmosphere->parameters.aerialPerspectiveMaxDistance;
+            frameUbo.aerial.distanceScale = atmosphere->parameters.objectAerialPerspectiveDistanceScale;
+            frameUbo.aerial.sliceCount = glm::max(atmosphere->parameters.aerialPerspectiveSize, 1);
+            frameUbo.aerial.enabled = applyAP ? 1 : 0;
+
+            rhi::GetDevice().UpdateBuffer(m_sceneFrameUbo, 0, sizeof(frameUbo), &frameUbo);
+            cmd.BindUniformBuffer(1, m_sceneFrameUbo, 0, sizeof(frameUbo));
+
+            // Bind all scene-level textures once for both Terrain and PBR GameObjects
+            ibl.BindMainPassTextures(cmd);
+            volumetric_cloud->BindAnalyticShadowTextures(cmd);
 
             const rhi::TextureHandle boundSpotRhi = spotShadowRhi.IsValid() ? spotShadowRhi : m_dummySpotShadowDepth;
             cmd.BindTexture(ShaderBindings::MainPass::kSpotShadowRaw, boundSpotRhi);
             cmd.BindTexture(ShaderBindings::MainPass::kSpotShadowCompare, boundSpotRhi, m_spotCompareSampler);
             cmd.BindTexture(ShaderBindings::MainPass::kSurfaceShadowCSM, surfaceCSMRhi);
-            cmd.BindTexture(ShaderBindings::MainPass::kGTAO, gtaoRhi);
+            cmd.BindTexture(ShaderBindings::MainPass::kGTAO, gtaoRhi.IsValid() ? gtaoRhi : m_dummyGTAO2D);
+            cmd.BindTexture(ShaderBindings::MainPass::kAerialPerspective, applyAP ? aerialRhi : m_dummyAerial3D);
 
-            terrain->Render(camera, ibl, *atmosphere, sunLight, aerialRhi);
-
-            testShader.use();
-            testShader.setMat4("view", camera.GetView());
-            testShader.setMat4("projection", camera.GetProjection());
-            testShader.setVec3("viewPos", camera.GetPosition());
-            testShader.setBool("outputLinear", true);
-
-            testShader.setBool("useDirectionalLight", true);
-            testShader.setVec3("sunDirection", sunDirection);
-            testShader.setVec3("light.intensity", sunLight.GetActiveRadiance());
-            testShader.setFloat("groundIntersectionAngle", sunLight.groundIntersectionAngle);
-
-            testShader.setMat3("environmentRotation", glm::mat3(1.0f));
-            ibl.Bind(testShader, sunLight);
-            testShader.setBool("useAerialPerspective", wantAerialPerspective && aerialRhi.IsValid());
-            testShader.setVec3("aerialPerspectiveViewportSize", glm::vec3(static_cast<float>(targetWidth), static_cast<float>(targetHeight), 0.0f));
-            testShader.setFloat("aerialPerspectiveMaxDistance", atmosphere->parameters.aerialPerspectiveMaxDistance);
-            testShader.setFloat("aerialPerspectiveDistanceScale", atmosphere->parameters.objectAerialPerspectiveDistanceScale);
-            testShader.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere->parameters.aerialPerspectiveSize, 1));
-            testShader.setInt("aerialPerspectiveVolume", static_cast<int>(ShaderBindings::MainPass::kAerialPerspective));
-            if (wantAerialPerspective && aerialRhi.IsValid()) {
-                cmd.BindTexture(ShaderBindings::MainPass::kAerialPerspective, aerialRhi);
-            }
+            terrain->Render(cmd);
 
             for (const auto& object : game_objects) {
                 if (object.get() == terrain->GetGameObject()) continue;
                 if (object->GetName() == "cloudVolume") continue;
-                object->Draw();
+                object->DrawPBR(cmd, m_customMaterialUbo);
             }
             cmd.UnbindTexture(ShaderBindings::MainPass::kSpotShadowCompare);
 
@@ -748,11 +790,31 @@ void Scene::RenderSkyLight(Camera& camera, RenderProfiler& profiler, bool output
 void Scene::Unload() {
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
-        if (m_spotCompareSampler) device.DestroySampler(m_spotCompareSampler);
+        if (m_spotCompareSampler)   device.DestroySampler(m_spotCompareSampler);
         if (m_dummySpotShadowDepth) device.DestroyTexture(m_dummySpotShadowDepth);
+        if (m_dummyAerial3D)        device.DestroyTexture(m_dummyAerial3D);
+        if (m_dummyGTAO2D)          device.DestroyTexture(m_dummyGTAO2D);
+
+        if (m_shadowShader)         device.DestroyShader(m_shadowShader);
+        if (m_pbrShader)            device.DestroyShader(m_pbrShader);
+        if (m_depthPrepassShader)   device.DestroyShader(m_depthPrepassShader);
+
+        if (m_shadowPassUbo)        device.DestroyBuffer(m_shadowPassUbo);
+        if (m_sceneFrameUbo)        device.DestroyBuffer(m_sceneFrameUbo);
+        if (m_customMaterialUbo)    device.DestroyBuffer(m_customMaterialUbo);
+        if (m_depthPrepassUbo)      device.DestroyBuffer(m_depthPrepassUbo);
     }
     m_spotCompareSampler = {};
     m_dummySpotShadowDepth = {};
+    m_dummyAerial3D = {};
+    m_dummyGTAO2D = {};
+    m_shadowShader = {};
+    m_pbrShader = {};
+    m_depthPrepassShader = {};
+    m_shadowPassUbo = {};
+    m_sceneFrameUbo = {};
+    m_customMaterialUbo = {};
+    m_depthPrepassUbo = {};
 
     gtao.Unload();
     ibl.Unload();
@@ -762,7 +824,7 @@ void Scene::Unload() {
     if (terrain) terrain->Unload();
 }
 
-GameObject& Scene::AddGameObject(std::string name, Model* model, Shader* shader) {
+GameObject& Scene::AddGameObject(std::string name, Model* model, rhi::ShaderHandle shader) {
     game_objects.push_back(std::make_unique<GameObject>(next_id++, std::move(name), model, shader));
     return *game_objects.back();
 }
@@ -772,8 +834,27 @@ GameObject* Scene::GetSelected() {
     return nullptr;
 }
 
+void Scene::RenderFeaturesEditor(Editor& editor, PostProcess& postProcess) {
+    // Ordered strictly by rendering pipeline / feature implementation order
+    if (editor.BeginSunLight(sunLight)) atmosphere->MarkSunDirty();
+    if (editor.BeginSkyAtmosphere(*atmosphere)) {
+        sunLight.MarkColorDirty();
+        ibl.MarkSkyTableDirty();
+    }
+    editor.BeginVolumetricCloud(*volumetric_cloud);
+    editor.BeginPointLights(pointLights, penumbraLight);
+    if (terrain) editor.BeginTerrain(*terrain);
+    editor.BeginGTAO(gtao);
+    editor.BeginPostProcess(postProcess);
+}
+
+void Scene::RenderSceneEditor(Editor& editor) {
+    editor.BeginHierarchy(*this);
+    if (GameObject* selected = GetSelected()) editor.BeginDetails(*selected);
+}
+
 void Scene::RenderEditor(Editor& editor) {
-    if (editor.BeginSunLight(sunLight)) atmosphere->MarkParametersDirty();
+    if (editor.BeginSunLight(sunLight)) atmosphere->MarkSunDirty();
     editor.BeginPointLights(pointLights, penumbraLight);
     if (editor.BeginSkyAtmosphere(*atmosphere)) {
         sunLight.MarkColorDirty();

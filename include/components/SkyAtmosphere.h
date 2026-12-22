@@ -6,7 +6,6 @@
 #include <glm/glm.hpp>
 
 #include "renderer/LUT.h"
-#include "renderer/Shader.h"
 #include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
 
@@ -65,8 +64,9 @@ public:
     void Unload();
     void RenderEditor(Editor& editor);
 
-    void MarkParametersDirty() { parametersDirty = true; }
-    bool IsParametersDirty() const { return parametersDirty; }
+    void MarkParametersDirty() { parametersDirty = true; skyViewDirty = true; }
+    void MarkSunDirty() { skyViewDirty = true; }
+    bool IsParametersDirty() const { return parametersDirty || skyViewDirty; }
 
     // Immediate LUT refresh & sky draw helpers (used during startup & IBL 24-slice offline baking)
     void RefreshLUTsIfDirty(const SunLight& sunLight);
@@ -115,14 +115,14 @@ public:
         bool hasCloudShadow,
         const glm::mat4* cloudShadowVPs,
         float cloudDepthRange,
-        float cloudStrength
+        float cloudStrength,
+        bool isIBLBake = false
     );
 
-    Shader shader_sky_atmosphere = Shader("shaders/sky_atmosphere/full_screen.vert", "shaders/sky_atmosphere/sky_atmosphere.frag");
     SkyAtmosphereParams parameters;
 
-    void RenderTransmittanceLUT();
-    void RenderSkyViewLUT();
+    void RenderTransmittanceLUT(const SunLight& sunLight);
+    void RenderSkyViewLUT(const SunLight& sunLight);
     const LUT* GetTransmittanceLUT() const { return GetLUT("transmittance_lut.png"); }
     bool SaveTransmittanceLUT(const std::string& outputPath) const;
     bool SaveSkyViewLUT(const std::string& outputPath) const;
@@ -130,12 +130,15 @@ public:
 private:
     LUT* GetLUT(const std::string& name);
     const LUT* GetLUT(const std::string& name) const;
-    bool RenderLUT(LUT& lut, Shader& shader, const std::function<void(Shader&)>& configure);
-    void EnsureDummyShadowResources();
+    void EnsureResourcesInitialized();
 
     std::vector<LUT> luts;
     bool parametersDirty = true;
+    bool skyViewDirty = true;
 
+    rhi::ShaderHandle m_skyShader{};
+    rhi::BufferHandle m_skyUbo{};
+    rhi::TextureHandle m_dummyLut2D{};
     rhi::TextureHandle m_dummyShadowDepth{};
     rhi::TextureHandle m_dummyCloudShadowArray{};
 };

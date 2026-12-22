@@ -23,7 +23,8 @@ LUT::~LUT() {
 }
 
 LUT::LUT(LUT&& other) noexcept
-    : name(std::move(other.name)), m_texture(other.m_texture), width(other.width), height(other.height) {
+    : name(std::move(other.name)), m_texture(other.m_texture), width(other.width), height(other.height),
+      m_cpuCache(std::move(other.m_cpuCache)) {
     other.m_texture = {};
 }
 
@@ -37,6 +38,7 @@ LUT& LUT::operator=(LUT&& other) noexcept {
     m_texture = other.m_texture;
     width = other.width;
     height = other.height;
+    m_cpuCache = std::move(other.m_cpuCache);
     other.m_texture = {};
     return *this;
 }
@@ -69,6 +71,11 @@ glm::vec3 LUT::ReadPixelRGB(int x, int y) const {
     if (!m_texture || !rhi::HasDevice()) return glm::vec3(1.0f);
     const int clampedX = std::clamp(x, 0, std::max(width - 1, 0));
     const int clampedY = std::clamp(y, 0, std::max(height - 1, 0));
+    const std::size_t expectedFloats = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3;
+    if (m_cpuCache.size() == expectedFloats && expectedFloats > 0) {
+        const std::size_t idx = (static_cast<std::size_t>(clampedY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(clampedX)) * 3;
+        return glm::vec3(m_cpuCache[idx + 0], m_cpuCache[idx + 1], m_cpuCache[idx + 2]);
+    }
     float rgb[3] = { 1.0f, 1.0f, 1.0f };
     rhi::GetDevice().ReadTextureData(
         m_texture,
@@ -101,6 +108,8 @@ bool LUT::Save(const std::string& path) const {
         )) {
         return false;
     }
+
+    m_cpuCache = pixels;
 
     std::vector<unsigned char> image(pixels.size());
     for (int y = 0; y < height; ++y) {

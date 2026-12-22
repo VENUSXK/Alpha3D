@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <string>
 
 #include "renderer/ShaderBindings.h"
@@ -11,6 +12,50 @@
 #include "rhi/RHIResources.h"
 
 namespace {
+
+struct alignas(16) TAAPassUBO {
+    glm::mat4 invCurrViewProj;
+    glm::mat4 prevViewProj;
+    glm::mat4 invCurrProjection;
+    glm::mat4 invCurrView;
+    glm::vec3 prevCameraPos;
+    float blendFactor;
+    float varianceGamma;
+    int32_t historyValid;
+    glm::vec2 _pad{ 0.0f };
+};
+static_assert(sizeof(TAAPassUBO) == 288, "TAAPassUBO must match Slang std140 layout");
+
+struct alignas(16) BloomDownsamplePushData {
+    glm::vec2 srcTexelSize;
+    int32_t mipLevel;
+    float bloomThreshold;
+    float bloomSoftKnee;
+    float bloomMaxBrightness;
+    float _pad1 = 0.0f;
+    float _pad2 = 0.0f;
+};
+static_assert(sizeof(BloomDownsamplePushData) == 32 && sizeof(BloomDownsamplePushData) <= 128, "PushConstant size check");
+
+struct alignas(16) BloomUpsamplePushData {
+    float filterRadius;
+    float aspectRatio;
+    float scatter;
+    float _pad1 = 0.0f;
+};
+static_assert(sizeof(BloomUpsamplePushData) == 16 && sizeof(BloomUpsamplePushData) <= 128, "PushConstant size check");
+
+struct alignas(16) TonemapPushData {
+    float bloomIntensity;
+    float exposure;
+    float gamma;
+    int32_t toneMappingMode;
+    int32_t enableBloom;
+    int32_t _pad0 = 0;
+    int32_t _pad1 = 0;
+    int32_t _pad2 = 0;
+};
+static_assert(sizeof(TonemapPushData) == 32 && sizeof(TonemapPushData) <= 128, "PushConstant size check");
 
 float Halton(int index, int base) {
     float result = 0.0f;
@@ -22,17 +67,6 @@ float Halton(int index, int base) {
         f /= static_cast<float>(base);
     }
     return result;
-}
-
-rhi::ShaderHandle CreatePostProcessShader(const char* fragPath, const char* debugName) {
-    rhi::ShaderProgramDesc desc{};
-    desc.vertexShader.stage = rhi::ShaderStage::Vertex;
-    desc.vertexShader.filePath = "shaders/post_process/full_screen.vert";
-    desc.fragmentShader.stage = rhi::ShaderStage::Fragment;
-    desc.fragmentShader.filePath = fragPath;
-    desc.linkStages = true;
-    desc.debugName = debugName;
-    return rhi::GetDevice().CreateShaderProgram(desc);
 }
 
 } // namespace
@@ -51,6 +85,7 @@ PostProcess::~PostProcess() {
         if (h) device.DestroyTexture(h);
         h = {};
     }
+    if (m_taaUbo) device.DestroyBuffer(m_taaUbo);
     if (m_tonemapShader) device.DestroyShader(m_tonemapShader);
     if (m_taaShader) device.DestroyShader(m_taaShader);
     if (m_bloomDownsampleShader) device.DestroyShader(m_bloomDownsampleShader);
@@ -58,17 +93,34 @@ PostProcess::~PostProcess() {
 }
 
 void PostProcess::EnsureShadersInitialized() {
+    rhi::RHIDevice& device = rhi::GetDevice();
     if (!m_tonemapShader) {
-        m_tonemapShader = CreatePostProcessShader("shaders/post_process/post_process.frag", "PostProcess_Tonemap");
+        m_tonemapShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("post_process/post_process", "PostProcess_Tonemap")
+        );
     }
     if (!m_taaShader) {
-        m_taaShader = CreatePostProcessShader("shaders/post_process/taa.frag", "PostProcess_TAA");
+        m_taaShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("post_process/taa", "PostProcess_TAA")
+        );
     }
     if (!m_bloomDownsampleShader) {
-        m_bloomDownsampleShader = CreatePostProcessShader("shaders/post_process/bloom_downsample.frag", "PostProcess_BloomDownsample");
+        m_bloomDownsampleShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("post_process/bloom_downsample", "PostProcess_BloomDownsample")
+        );
     }
     if (!m_bloomUpsampleShader) {
-        m_bloomUpsampleShader = CreatePostProcessShader("shaders/post_process/bloom_upsample.frag", "PostProcess_BloomUpsample");
+        m_bloomUpsampleShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("post_process/bloom_upsample", "PostProcess_BloomUpsample")
+        );
+    }
+    if (!m_taaUbo) {
+        rhi::BufferDesc bufDesc{};
+        bufDesc.size = sizeof(TAAPassUBO);
+        bufDesc.usage = rhi::BufferUsage::Uniform;
+        bufDesc.memoryUsage = rhi::MemoryUsage::HostVisible;
+        bufDesc.debugName = "PostProcess_TAA_UBO";
+        m_taaUbo = device.CreateBuffer(bufDesc);
     }
 }
 
@@ -163,12 +215,18 @@ void PostProcess::AddPasses(
         );
 
         const glm::mat4 currViewProj = unjitteredProjection * view;
-        const glm::mat4 capturedPrevVP = prevViewProj;
-        const glm::vec3 capturedPrevPos = prevCameraPos;
-        const bool capturedHistoryValid = taaHistoryValid;
-        const float capturedBlend = taaBlend;
-        const float capturedGamma = taaVarianceGamma;
+        TAAPassUBO uboData{};
+        uboData.invCurrViewProj = glm::inverse(currViewProj);
+        uboData.prevViewProj = prevViewProj;
+        uboData.invCurrProjection = glm::inverse(unjitteredProjection);
+        uboData.invCurrView = glm::inverse(view);
+        uboData.prevCameraPos = prevCameraPos;
+        uboData.blendFactor = taaBlend;
+        uboData.varianceGamma = taaVarianceGamma;
+        uboData.historyValid = taaHistoryValid ? 1 : 0;
+
         const rhi::ShaderHandle taaShader = m_taaShader;
+        const rhi::BufferHandle taaUbo = m_taaUbo;
 
         graph.AddPass(
             "PostProcess/TAA",
@@ -188,19 +246,9 @@ void PostProcess::AddPasses(
                 cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
                 cmd.BindVertexBuffer(0, {});
 
+                rhi::GetDevice().UpdateBuffer(taaUbo, 0, sizeof(TAAPassUBO), &uboData);
                 cmd.BindShader(taaShader);
-                cmd.SetUniformInt("currentColorTex", static_cast<int>(ShaderBindings::PostPass::kTAACurrentColor));
-                cmd.SetUniformInt("historyColorTex", static_cast<int>(ShaderBindings::PostPass::kTAAHistoryColor));
-                cmd.SetUniformInt("sceneDepthTex", static_cast<int>(ShaderBindings::PostPass::kTAASceneDepth));
-                cmd.SetUniformMat4("invCurrViewProj", glm::inverse(currViewProj));
-                cmd.SetUniformMat4("prevViewProj", capturedPrevVP);
-                cmd.SetUniformMat4("invCurrProjection", glm::inverse(unjitteredProjection));
-                cmd.SetUniformMat4("invCurrView", glm::inverse(view));
-                cmd.SetUniformVec3("prevCameraPos", capturedPrevPos);
-                cmd.SetUniformFloat("blendFactor", capturedBlend);
-                cmd.SetUniformFloat("varianceGamma", capturedGamma);
-                cmd.SetUniformBool("historyValid", capturedHistoryValid);
-
+                cmd.BindUniformBuffer(1, taaUbo, 0, sizeof(TAAPassUBO));
                 cmd.BindTexture(ShaderBindings::PostPass::kTAACurrentColor, ctx.GetTexture(sceneColorHdr));
                 cmd.BindTexture(ShaderBindings::PostPass::kTAAHistoryColor, ctx.GetTexture(historyRead));
                 cmd.BindTexture(ShaderBindings::PostPass::kTAASceneDepth, ctx.GetTexture(sceneDepth));
@@ -219,7 +267,6 @@ void PostProcess::AddPasses(
         if (!enableTAA) {
             taaHistoryValid = false;
         }
-        // Register unreferenced TAA pass so Dead-Pass Culling explicitly culls it when TAA is off
         const rg::RGTextureHandle unusedTaaOut = graph.CreateTexture("TAA_CulledOut", taaDesc);
         graph.AddPass(
             "PostProcess/TAA",
@@ -251,17 +298,18 @@ void PostProcess::AddPasses(
         bloomMips[i] = graph.CreateTexture(name.c_str(), mipDesc);
     }
 
-    const float capturedThreshold = bloomThreshold;
-    const float capturedSoftKnee = bloomSoftKnee;
     const rhi::ShaderHandle downsampleShader = m_bloomDownsampleShader;
-
     rg::RGTextureHandle srcTex = resolvedHdr;
     glm::uvec2 srcSize(width, height);
     for (int i = 0; i < BLOOM_MIP_COUNT; ++i) {
         const rg::RGTextureHandle passSrc = srcTex;
         const rg::RGTextureHandle passDst = bloomMips[i];
-        const glm::vec2 srcTexelSize(1.0f / static_cast<float>(srcSize.x), 1.0f / static_cast<float>(srcSize.y));
-        const int level = i;
+        BloomDownsamplePushData push{};
+        push.srcTexelSize = glm::vec2(1.0f / static_cast<float>(srcSize.x), 1.0f / static_cast<float>(srcSize.y));
+        push.mipLevel = i;
+        push.bloomThreshold = bloomThreshold;
+        push.bloomSoftKnee = bloomSoftKnee;
+        push.bloomMaxBrightness = bloomMaxBrightness;
         const std::string passName = "PostProcess/BloomDown" + std::to_string(i);
 
         graph.AddPass(
@@ -281,11 +329,7 @@ void PostProcess::AddPasses(
                 cmd.BindVertexBuffer(0, {});
 
                 cmd.BindShader(downsampleShader);
-                cmd.SetUniformInt("srcTexture", static_cast<int>(ShaderBindings::PostPass::kBloomSrc));
-                cmd.SetUniformFloat("bloomThreshold", capturedThreshold);
-                cmd.SetUniformFloat("bloomSoftKnee", capturedSoftKnee);
-                cmd.SetUniformVec2("srcTexelSize", srcTexelSize);
-                cmd.SetUniformInt("mipLevel", level);
+                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
                 cmd.BindTexture(ShaderBindings::PostPass::kBloomSrc, ctx.GetTexture(passSrc));
                 cmd.Draw(3);
             }
@@ -295,8 +339,10 @@ void PostProcess::AddPasses(
         srcSize = mipSizes[i];
     }
 
-    const float capturedRadius = bloomFilterRadius;
-    const float aspectRatio = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
+    BloomUpsamplePushData upPush{};
+    upPush.filterRadius = bloomFilterRadius;
+    upPush.aspectRatio = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
+    upPush.scatter = std::clamp(bloomScatter, 0.05f, 0.98f);
     const rhi::ShaderHandle upsampleShader = m_bloomUpsampleShader;
 
     for (int i = BLOOM_MIP_COUNT - 1; i > 0; --i) {
@@ -313,15 +359,14 @@ void PostProcess::AddPasses(
             [=](const rg::RenderGraphContext& ctx) {
                 rhi::RHICommandList& cmd = ctx.GetCommandList();
                 cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
-                cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::One, rhi::BlendFactor::One, rhi::BlendFactor::One });
+                // Shader outputs (upsample * scatter, 1 - scatter); One + SrcAlpha computes exact lerp(dst, upsample, scatter)
+                cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::Zero, rhi::BlendFactor::One });
                 cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
                 cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
                 cmd.BindVertexBuffer(0, {});
 
                 cmd.BindShader(upsampleShader);
-                cmd.SetUniformInt("srcTexture", static_cast<int>(ShaderBindings::PostPass::kBloomSrc));
-                cmd.SetUniformFloat("filterRadius", capturedRadius);
-                cmd.SetUniformFloat("aspectRatio", aspectRatio);
+                cmd.PushConstants(rhi::ShaderStage::Fragment, &upPush, sizeof(upPush));
                 cmd.BindTexture(ShaderBindings::PostPass::kBloomSrc, ctx.GetTexture(passSrc));
                 cmd.Draw(3);
             }
@@ -333,11 +378,13 @@ void PostProcess::AddPasses(
     // =========================================================================
     const bool useBloom = enableBloom && bloomIntensity > 0.0f && width > 1 && height > 1;
     const rg::RGTextureHandle finalBloom = bloomMips[0];
-    const float capturedBloomIntensity = bloomIntensity;
-    const float capturedExposure = exposure;
-    const float capturedGammaOut = gamma;
-    const int capturedToneMode = toneMappingMode;
     const rhi::ShaderHandle tonemapShader = m_tonemapShader;
+
+    TonemapPushData tonePush{};
+    tonePush.bloomIntensity = bloomIntensity;
+    tonePush.exposure = exposure;
+    tonePush.gamma = gamma;
+    tonePush.toneMappingMode = toneMappingMode;
 
     if (explicitOutputTarget.IsValid()) {
         graph.ExportTexture(explicitOutputTarget);
@@ -347,7 +394,6 @@ void PostProcess::AddPasses(
         "PostProcess/Tonemap",
         [&](rg::RenderGraphBuilder& builder) {
             builder.Read(resolvedHdr);
-            // Only declare Read(finalBloom) when Bloom is active; otherwise all 9 Bloom passes get culled!
             if (useBloom) {
                 builder.Read(finalBloom);
             }
@@ -357,7 +403,7 @@ void PostProcess::AddPasses(
                 builder.SetSwapchainTarget(width, height, rhi::LoadOp::Clear, { 0.0f, 0.0f, 0.0f, 1.0f }, true, rhi::LoadOp::Clear);
             }
         },
-        [=](const rg::RenderGraphContext& ctx) {
+        [=](const rg::RenderGraphContext& ctx) mutable {
             rhi::RHICommandList& cmd = ctx.GetCommandList();
             cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
             cmd.SetBlendState({ false });
@@ -368,16 +414,10 @@ void PostProcess::AddPasses(
             cmd.BindVertexBuffer(0, {});
 
             const rhi::TextureHandle bloomRhi = useBloom ? ctx.GetTexture(finalBloom) : rhi::TextureHandle{};
+            tonePush.enableBloom = bloomRhi.IsValid() ? 1 : 0;
 
             cmd.BindShader(tonemapShader);
-            cmd.SetUniformInt("hdrSceneTexture", static_cast<int>(ShaderBindings::PostPass::kTonemapSceneHDR));
-            cmd.SetUniformInt("bloomTexture", static_cast<int>(ShaderBindings::PostPass::kTonemapBloom));
-            cmd.SetUniformBool("enableBloom", bloomRhi.IsValid());
-            cmd.SetUniformFloat("bloomIntensity", capturedBloomIntensity);
-            cmd.SetUniformFloat("exposure", capturedExposure);
-            cmd.SetUniformFloat("gamma", capturedGammaOut);
-            cmd.SetUniformInt("toneMappingMode", capturedToneMode);
-
+            cmd.PushConstants(rhi::ShaderStage::Fragment, &tonePush, sizeof(tonePush));
             cmd.BindTexture(ShaderBindings::PostPass::kTonemapSceneHDR, ctx.GetTexture(resolvedHdr));
             cmd.BindTexture(ShaderBindings::PostPass::kTonemapBloom, bloomRhi);
             cmd.Draw(3);

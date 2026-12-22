@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <glm/glm.hpp>
 
 #include "rhi/RHITypes.h"
@@ -24,6 +25,7 @@ public:
     void Allocate();
     void Bind(unsigned int slot = 0) const;
     glm::vec3 ReadPixelRGB(int x, int y) const;
+    void InvalidateCpuCache() { m_cpuCache.clear(); }
     bool Save(const std::string& path) const;
 
 private:
@@ -31,4 +33,5 @@ private:
     rhi::TextureHandle m_texture{};
     int width = 0;
     int height = 0;
+    mutable std::vector<float> m_cpuCache;
 };

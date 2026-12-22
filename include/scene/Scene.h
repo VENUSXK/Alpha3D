@@ -24,7 +24,6 @@ class Model;
 class PostProcess;
 class RenderProfiler;
 class SkyAtmosphere;
-class Shader;
 class Terrain;
 class VolumetricCloud;
 class Window;
@@ -48,6 +47,8 @@ public:
     );
     void Unload();
     void RenderEditor(Editor& editor);
+    void RenderFeaturesEditor(Editor& editor, PostProcess& postProcess);
+    void RenderSceneEditor(Editor& editor);
 
     const IBL& GetIBL() const { return ibl; }
     IBL& GetIBL() { return ibl; }
@@ -62,7 +63,7 @@ public:
     GTAO& GetGTAO() { return gtao; }
     const GTAO& GetGTAO() const { return gtao; }
 
-    GameObject& AddGameObject(std::string name, Model* model, Shader* shader);
+    GameObject& AddGameObject(std::string name, Model* model, rhi::ShaderHandle shader = {});
     void SetSelected(uint32_t id) { selected_id = id; }
     GameObject* GetSelected();
     void ClearSelection() { selected_id = 0; }
@@ -70,15 +71,22 @@ public:
     void Clear();
 
 private:
-    Shader shadowShader{ "shaders/shadow/shadow.vert", "shaders/shadow/shadow.frag" };
-    Shader depthPrepassShader{ "shaders/gtao/depth_prepass.vert", "shaders/gtao/depth_prepass.frag" };
-    Shader testShader{ "shaders/pbr/pbr_ibl_test.vert", "shaders/pbr/pbr_ibl_test.frag" };
+    rhi::ShaderHandle m_shadowShader{};
+    rhi::ShaderHandle m_pbrShader{};
+    rhi::ShaderHandle m_depthPrepassShader{};
+
+    rhi::BufferHandle m_shadowPassUbo{};
+    rhi::BufferHandle m_sceneFrameUbo{};
+    rhi::BufferHandle m_customMaterialUbo{};
+    rhi::BufferHandle m_depthPrepassUbo{};
 
     std::unique_ptr<Model> testModel;
     GameObject* testObject = nullptr;
 
     rhi::SamplerHandle m_spotCompareSampler{};
     rhi::TextureHandle m_dummySpotShadowDepth{};
+    rhi::TextureHandle m_dummyAerial3D{};
+    rhi::TextureHandle m_dummyGTAO2D{};
     int penumbraLight = -1;
     int shadowSize = 512;
     int surfaceShadowSize = 2048;
