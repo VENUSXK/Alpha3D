@@ -2,10 +2,9 @@
 import fullscreen;
 
 struct BloomUpsamplePushData {
+    float2 srcTexelSize;
     float filterRadius;
-    float aspectRatio;
     float scatter;
-    float _pad1;
 };
 
 A3_PUSH_CONSTANT ConstantBuffer<BloomUpsamplePushData> g_push;
@@ -19,8 +18,10 @@ FullscreenVSOutput vertexMain(uint vertexID : SV_VertexID) {
 [shader("fragment")]
 float4 fragmentMain(FullscreenVSOutput input) : SV_Target0 {
     float2 screenUV = input.screenUV;
-    float x = g_push.filterRadius / max(g_push.aspectRatio, 1e-4);
-    float y = g_push.filterRadius;
+    // Scale 3x3 tent kernel in source-mip texel units so every pyramid level
+    // (from Mip 6 to Mip 1) reconstructs smoothly without bilinear blockiness or 3x3 ghosts.
+    float x = g_push.srcTexelSize.x * g_push.filterRadius;
+    float y = g_push.srcTexelSize.y * g_push.filterRadius;
 
     // 3x3 tent filter for smooth, artifact-free upsampling
     float3 a = srcTexture.Sample(float2(screenUV.x - x, screenUV.y + y)).rgb;

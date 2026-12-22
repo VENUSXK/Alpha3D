@@ -38,10 +38,9 @@ struct alignas(16) BloomDownsamplePushData {
 static_assert(sizeof(BloomDownsamplePushData) == 32 && sizeof(BloomDownsamplePushData) <= 128, "PushConstant size check");
 
 struct alignas(16) BloomUpsamplePushData {
+    glm::vec2 srcTexelSize;
     float filterRadius;
-    float aspectRatio;
     float scatter;
-    float _pad1 = 0.0f;
 };
 static_assert(sizeof(BloomUpsamplePushData) == 16 && sizeof(BloomUpsamplePushData) <= 128, "PushConstant size check");
 
@@ -339,16 +338,20 @@ void PostProcess::AddPasses(
         srcSize = mipSizes[i];
     }
 
-    BloomUpsamplePushData upPush{};
-    upPush.filterRadius = bloomFilterRadius;
-    upPush.aspectRatio = static_cast<float>(width) / static_cast<float>(std::max(height, 1u));
-    upPush.scatter = std::clamp(bloomScatter, 0.05f, 0.98f);
     const rhi::ShaderHandle upsampleShader = m_bloomUpsampleShader;
 
     for (int i = BLOOM_MIP_COUNT - 1; i > 0; --i) {
         const rg::RGTextureHandle passSrc = bloomMips[i];
         const rg::RGTextureHandle passDst = bloomMips[i - 1];
         const std::string passName = "PostProcess/BloomUp" + std::to_string(i - 1);
+
+        BloomUpsamplePushData upPush{};
+        upPush.srcTexelSize = glm::vec2(
+            1.0f / static_cast<float>(std::max(mipSizes[i].x, 1u)),
+            1.0f / static_cast<float>(std::max(mipSizes[i].y, 1u))
+        );
+        upPush.filterRadius = std::clamp(bloomFilterRadius, 0.25f, 3.0f);
+        upPush.scatter = std::clamp(bloomScatter, 0.05f, 0.98f);
 
         graph.AddPass(
             passName.c_str(),

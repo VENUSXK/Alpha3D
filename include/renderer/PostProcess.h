@@ -23,7 +23,7 @@ public:
     float bloomThreshold = 1.15f;
     float bloomSoftKnee = 0.5f;
     float bloomIntensity = 0.30f;
-    float bloomFilterRadius = 0.006f;
+    float bloomFilterRadius = 1.0f; // Source-mip texel radius for 3x3 tent upsample
     float bloomScatter = 0.72f;
     float bloomMaxBrightness = 32.0f;
 
