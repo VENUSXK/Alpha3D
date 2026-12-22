@@ -36,3 +36,6 @@ assets/hdri/
 .agent/
 .agents/
 commit/
+
+# Local showcase website
+docs/

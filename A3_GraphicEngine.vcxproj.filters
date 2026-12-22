@@ -82,6 +82,15 @@
     <Filter Include="Shader\Shadow">
       <UniqueIdentifier>{c8f57b33-5510-4bdb-abfa-48701d9e075f}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Shader\Common">
+      <UniqueIdentifier>{1e62a0b4-5c21-4d87-9f3a-6b81e2c409d1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shader\GTAO">
+      <UniqueIdentifier>{4a7d91c2-8b3e-4f15-a6c0-2d93e7b145f8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Shader\Post_Process">
+      <UniqueIdentifier>{7b3f52e9-1d64-4a8c-b9e1-5c48f0a236d7}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\renderer\Camera.cpp">
@@ -191,134 +200,98 @@
     <None Include="config\engine.toml">
       <Filter>Config</Filter>
     </None>
-    <None Include="shaders\common\aerial_perspective.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\aerial_perspective.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\cloud_shadow.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\cloud_shadow_sampling.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\gtao.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\fullscreen.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\pbr_brdf.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\gtao_sampling.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\point_light.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\pbr_brdf.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\shadow.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\platform.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\common\sky_ibl.glsl">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\point_light.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\gtao\depth_prepass.frag">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\scene_frame.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\gtao\depth_prepass.vert">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\sky_ibl.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\gtao\gtao.frag">
-      <Filter>Shader</Filter>
+    <None Include="shaders\common\surface_shadow.slang">
+      <Filter>Shader\Common</Filter>
     </None>
-    <None Include="shaders\gtao\gtao_blur.frag">
-      <Filter>Shader</Filter>
+    <None Include="shaders\gtao\depth_prepass.slang">
+      <Filter>Shader\GTAO</Filter>
     </None>
-    <None Include="shaders\pbr\brdf_integrate.frag">
+    <None Include="shaders\gtao\gtao.slang">
+      <Filter>Shader\GTAO</Filter>
+    </None>
+    <None Include="shaders\gtao\gtao_blur.slang">
+      <Filter>Shader\GTAO</Filter>
+    </None>
+    <None Include="shaders\pbr\brdf_integrate.slang">
       <Filter>Shader\PBR_IBL</Filter>
     </None>
-    <None Include="shaders\pbr\brdf_integrate.vert">
+    <None Include="shaders\pbr\irradiance_convolution.slang">
       <Filter>Shader\PBR_IBL</Filter>
     </None>
-    <None Include="shaders\pbr\equirect_to_cubemap.frag">
+    <None Include="shaders\pbr\pbr_ibl_test.slang">
       <Filter>Shader\PBR_IBL</Filter>
     </None>
-    <None Include="shaders\pbr\equirect_to_cubemap.vert">
+    <None Include="shaders\pbr\prefilter_convolution.slang">
       <Filter>Shader\PBR_IBL</Filter>
     </None>
-    <None Include="shaders\pbr\irradiance_convolution.frag">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\post_process\bloom_downsample.slang">
+      <Filter>Shader\Post_Process</Filter>
     </None>
-    <None Include="shaders\pbr\irradiance_convolution.vert">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\post_process\bloom_upsample.slang">
+      <Filter>Shader\Post_Process</Filter>
     </None>
-    <None Include="shaders\pbr\pbr_ibl.frag">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\post_process\post_process.slang">
+      <Filter>Shader\Post_Process</Filter>
     </None>
-    <None Include="shaders\pbr\pbr_ibl.vert">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\post_process\rg_debug_preview.slang">
+      <Filter>Shader\Post_Process</Filter>
     </None>
-    <None Include="shaders\pbr\prefilter_convolution.frag">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\post_process\taa.slang">
+      <Filter>Shader\Post_Process</Filter>
     </None>
-    <None Include="shaders\pbr\prefilter_convolution.vert">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\shadow\shadow.slang">
+      <Filter>Shader\Shadow</Filter>
     </None>
-    <None Include="shaders\pbr\skybox.frag">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\sky_atmosphere\sky_atmosphere.slang">
+      <Filter>Shader\Sky_Atmosphere</Filter>
     </None>
-    <None Include="shaders\pbr\skybox.vert">
-      <Filter>Shader\PBR_IBL</Filter>
+    <None Include="shaders\terrain\terrain.slang">
+      <Filter>Shader\Terrain</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_composite.slang">
+      <Filter>Shader\Volumetric_Cloud</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_god_rays.slang">
+      <Filter>Shader\Volumetric_Cloud</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_god_rays_composite.slang">
+      <Filter>Shader\Volumetric_Cloud</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\cloud_shadow.slang">
+      <Filter>Shader\Volumetric_Cloud</Filter>
+    </None>
+    <None Include="shaders\volumetric_cloud\volumetric_cloud.slang">
+      <Filter>Shader\Volumetric_Cloud</Filter>
     </None>
     <None Include="..\..\..\Downloads\icon.svg">
       <Filter>Resource</Filter>
-    </None>
-    <None Include="shaders\pbr\pbr_ibl_test.frag">
-      <Filter>Shader\PBR_IBL</Filter>
-    </None>
-    <None Include="shaders\pbr\pbr_ibl_test.vert">
-      <Filter>Shader\PBR_IBL</Filter>
-    </None>
-    <None Include="shaders\sky_atmosphere\sky_atmosphere.frag">
-      <Filter>Shader\Sky_Atmosphere</Filter>
-    </None>
-    <None Include="shaders\sky_atmosphere\full_screen.vert">
-      <Filter>Shader\Sky_Atmosphere</Filter>
-    </None>
-    <None Include="shaders\volumetric_cloud\volumetric_cloud.frag">
-      <Filter>Shader\Volumetric_Cloud</Filter>
-    </None>
-    <None Include="shaders\volumetric_cloud\cloud_god_rays.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\volumetric_cloud\cloud_god_rays_composite.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\volumetric_cloud\cloud_shadow.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\volumetric_cloud\cube.vert">
-      <Filter>Shader\Volumetric_Cloud</Filter>
-    </None>
-    <None Include="shaders\terrain\terrain.vert">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\bloom_downsample.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\bloom_upsample.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\full_screen.vert">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\post_process.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\rg_debug_preview.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\post_process\taa.frag">
-      <Filter>Shader</Filter>
-    </None>
-    <None Include="shaders\terrain\terrain.frag">
-      <Filter>Shader\Terrain</Filter>
-    </None>
-    <None Include="shaders\shadow\shadow.frag">
-      <Filter>Shader\Shadow</Filter>
-    </None>
-    <None Include="shaders\shadow\shadow.vert">
-      <Filter>Shader\Shadow</Filter>
     </None>
   </ItemGroup>
   <ItemGroup>
