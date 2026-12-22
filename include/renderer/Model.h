@@ -33,7 +33,7 @@ public:
     glm::vec3 GetSize() const { return maxPosition - minPosition; }
     glm::vec3 GetCenter() const { return (minPosition + maxPosition) * 0.5f; }
 
-    void DrawGeometry();
+    void DrawGeometry(bool skipFloodGlass = false);
     void DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle overrideMaterialUbo = {});
     void DrawShadow(rhi::RHICommandList& cmd, const glm::mat4& modelMatrix);
     void FlattenArea(const glm::vec2& center, float height, float radius, float transitionWidth);

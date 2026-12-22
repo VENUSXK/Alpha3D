@@ -167,9 +167,15 @@ struct alignas(16) VolumetricCloudUBO {
     int32_t useVerticalProbability = 0;
     int32_t useAerialPerspective = 0;
     int32_t useSkyIBL = 0;
-    int32_t _pad0 = 0;
+    int32_t hasSceneDepth = 0;
 };
 static_assert(sizeof(VolumetricCloudUBO) == 704, "VolumetricCloudUBO std140 check");
+
+struct alignas(16) CloudCompositePushData {
+    glm::vec2 halfSize{ 1.0f, 1.0f };
+    glm::vec2 halfTexelSize{ 1.0f, 1.0f };
+};
+static_assert(sizeof(CloudCompositePushData) == 16 && sizeof(CloudCompositePushData) <= 128, "CloudCompositePushData check");
 
 } // namespace
 
@@ -184,6 +190,11 @@ void VolumetricCloud::EnsureShadersAndBuffers() {
     if (!m_cloudShader) {
         m_cloudShader = device.CreateShaderProgram(
             rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/volumetric_cloud", "VolumetricCloud_Main")
+        );
+    }
+    if (!m_cloudCompositeShader) {
+        m_cloudCompositeShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/cloud_composite", "VolumetricCloud_Composite")
         );
     }
     if (!m_cloudShadowShader) {
@@ -625,6 +636,88 @@ void VolumetricCloud::AddGodRayPasses(
     }
 }
 
+void VolumetricCloud::AddCloudPasses(
+    rg::RenderGraph& graph,
+    Camera& camera,
+    const SunLight& sunLight,
+    const SkyAtmosphere& atmosphere,
+    const IBL& ibl,
+    rg::RGTextureHandle sceneColorHdr,
+    rg::RGTextureHandle sceneDepth,
+    rg::RGTextureHandle aerialPerspective,
+    bool useAerialPerspective,
+    uint32_t fullWidth,
+    uint32_t fullHeight
+) {
+    if (!loaded || !cloudVolume || !sceneColorHdr.IsValid() || fullWidth == 0 || fullHeight == 0) return;
+    EnsureShadersAndBuffers();
+
+    const uint32_t halfW = std::max(fullWidth / 2u, 1u);
+    const uint32_t halfH = std::max(fullHeight / 2u, 1u);
+
+    rg::RGTextureDesc cloudHalfDesc{};
+    cloudHalfDesc.type = rhi::TextureType::Tex2D;
+    cloudHalfDesc.format = rhi::Format::RGBA16F;
+    cloudHalfDesc.width = halfW;
+    cloudHalfDesc.height = halfH;
+    cloudHalfDesc.mipLevels = 1;
+    cloudHalfDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    cloudHalfDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+    cloudHalfDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+    cloudHalfDesc.defaultSampler.addressU = rhi::AddressMode::ClampToEdge;
+    cloudHalfDesc.defaultSampler.addressV = rhi::AddressMode::ClampToEdge;
+
+    const rg::RGTextureHandle rgCloudHalf = graph.CreateTexture("VolumetricCloudHalf", cloudHalfDesc);
+    const bool wantAerial = useAerialPerspective && atmosphere.parameters.useAerialPerspective && aerialPerspective.IsValid();
+
+    graph.AddPass(
+        "VolumetricCloud/RayMarchHalf",
+        [&](rg::RenderGraphBuilder& builder) {
+            if (sceneDepth.IsValid()) builder.Read(sceneDepth);
+            if (wantAerial) builder.Read(aerialPerspective);
+            builder.SetColorTarget(rgCloudHalf, rhi::LoadOp::Clear, { 0.0f, 0.0f, 0.0f, 0.0f });
+        },
+        [this, &camera, &sunLight, &atmosphere, &ibl, sceneDepth, aerialPerspective, wantAerial](const rg::RenderGraphContext& ctx) {
+            const rhi::TextureHandle depthRhi = sceneDepth.IsValid() ? ctx.GetTexture(sceneDepth) : rhi::TextureHandle{};
+            const rhi::TextureHandle aerialRhi = wantAerial ? ctx.GetTexture(aerialPerspective) : rhi::TextureHandle{};
+            RecordCloudDraw(camera, sunLight, atmosphere, ibl, aerialRhi, wantAerial, true, depthRhi, /*disableBlending=*/true);
+        }
+    );
+
+    if (parameters.cloudOpacity > 0.001f) {
+        const CloudCompositePushData push{
+            glm::vec2(static_cast<float>(halfW), static_cast<float>(halfH)),
+            glm::vec2(1.0f / static_cast<float>(halfW), 1.0f / static_cast<float>(halfH))
+        };
+
+        graph.AddPass(
+            "VolumetricCloud/CloudComposite",
+            [&](rg::RenderGraphBuilder& builder) {
+                builder.Read(rgCloudHalf);
+                if (sceneDepth.IsValid()) builder.Read(sceneDepth);
+                builder.SetColorTarget(sceneColorHdr, rhi::LoadOp::Load);
+            },
+            [this, rgCloudHalf, sceneDepth, push](const rg::RenderGraphContext& ctx) {
+                rhi::RHICommandList& cmd = ctx.GetCommandList();
+                cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+                cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha });
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                cmd.SetColorWriteMask({ true, true, true, true });
+                cmd.SetScissor(false);
+                cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+                cmd.BindVertexBuffer(0, {});
+
+                const rhi::TextureHandle depthRhi = sceneDepth.IsValid() ? ctx.GetTexture(sceneDepth) : m_dummyDepth2D;
+                cmd.BindShader(m_cloudCompositeShader);
+                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cmd.BindTexture(ShaderBindings::CloudPass::kCompositeCloudHalf, ctx.GetTexture(rgCloudHalf));
+                cmd.BindTexture(ShaderBindings::CloudPass::kCompositeSceneDepth, depthRhi.IsValid() ? depthRhi : m_dummyDepth2D);
+                cmd.Draw(3);
+            }
+        );
+    }
+}
+
 void VolumetricCloud::RecordCloudDraw(
     Camera& camera,
     const SunLight& sunLight,
@@ -632,7 +725,9 @@ void VolumetricCloud::RecordCloudDraw(
     const IBL& ibl,
     rhi::TextureHandle aerialPerspectiveTex,
     bool useAerialPerspective,
-    bool outputLinear
+    bool outputLinear,
+    rhi::TextureHandle sceneDepthTex,
+    bool disableBlending
 ) {
     if (!loaded || !cloudVolume) return;
     EnsureShadersAndBuffers();
@@ -751,6 +846,7 @@ void VolumetricCloud::RecordCloudDraw(
     ubo.useVerticalProbability = parameters.useVerticalProbability ? 1 : 0;
     ubo.useAerialPerspective = applyAerialPerspective ? 1 : 0;
     ubo.useSkyIBL = hasSkyIBL ? 1 : 0;
+    ubo.hasSceneDepth = sceneDepthTex.IsValid() ? 1 : 0;
 
     rhi::GetDevice().UpdateBuffer(m_cloudUbo, 0, sizeof(ubo), &ubo);
     cmd.BindShader(m_cloudShader);
@@ -766,6 +862,7 @@ void VolumetricCloud::RecordCloudDraw(
     } else {
         cmd.BindTexture(ShaderBindings::CloudPass::kSkyIrradianceArray, m_dummySkyCubeArray);
     }
+    cmd.BindTexture(ShaderBindings::CloudPass::kSceneDepth, sceneDepthTex.IsValid() ? sceneDepthTex : m_dummyDepth2D);
 
     const glm::vec3 localCameraPos = glm::vec3(
         inverseModel * glm::vec4(camera.GetPosition(), 1.0f)
@@ -776,9 +873,13 @@ void VolumetricCloud::RecordCloudDraw(
         localCameraPos.y >= -0.5f - epsilon && localCameraPos.y <= 0.5f + epsilon &&
         localCameraPos.z >= -0.5f - epsilon && localCameraPos.z <= 0.5f + epsilon;
 
-    cmd.SetDepthState({ true, false, rhi::CompareOp::LessEqual, /*depthClampEnable=*/true });
+    cmd.SetDepthState({ !disableBlending, false, rhi::CompareOp::LessEqual, /*depthClampEnable=*/true });
     cmd.SetRasterState({ cameraInsideVolume ? rhi::CullMode::Front : rhi::CullMode::Back, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
-    cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha });
+    if (disableBlending) {
+        cmd.SetBlendState({ false });
+    } else {
+        cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha });
+    }
 
     cubeModel.DrawGeometry();
 }
@@ -787,6 +888,7 @@ void VolumetricCloud::Unload() {
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
         if (m_cloudShader) device.DestroyShader(m_cloudShader);
+        if (m_cloudCompositeShader) device.DestroyShader(m_cloudCompositeShader);
         if (m_cloudShadowShader) device.DestroyShader(m_cloudShadowShader);
         if (m_godRaysShader) device.DestroyShader(m_godRaysShader);
         if (m_godRaysCompositeShader) device.DestroyShader(m_godRaysCompositeShader);
@@ -808,6 +910,7 @@ void VolumetricCloud::Unload() {
     }
 
     m_cloudShader = {};
+    m_cloudCompositeShader = {};
     m_cloudShadowShader = {};
     m_godRaysShader = {};
     m_godRaysCompositeShader = {};

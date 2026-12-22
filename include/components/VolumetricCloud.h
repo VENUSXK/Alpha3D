@@ -111,6 +111,21 @@ public:
         bool& outCloudShadowActive
     );
 
+    // Registers half-res VolumetricCloud ray-marching + depth-aware bilateral composite passes
+    void AddCloudPasses(
+        rg::RenderGraph& graph,
+        Camera& camera,
+        const SunLight& sunLight,
+        const SkyAtmosphere& atmosphere,
+        const IBL& ibl,
+        rg::RGTextureHandle sceneColorHdr,
+        rg::RGTextureHandle sceneDepth,
+        rg::RGTextureHandle aerialPerspective,
+        bool useAerialPerspective,
+        uint32_t fullWidth,
+        uint32_t fullHeight
+    );
+
     // Registers half-res GodRays integration + composite passes (auto-culled when enableGodRays is disabled)
     void AddGodRayPasses(
         rg::RenderGraph& graph,
@@ -137,7 +152,9 @@ public:
         const IBL& ibl,
         rhi::TextureHandle aerialPerspectiveTex,
         bool useAerialPerspective,
-        bool outputLinear
+        bool outputLinear,
+        rhi::TextureHandle sceneDepthTex = {},
+        bool disableBlending = false
     );
 
     const glm::mat4* GetCloudShadowViewProjections() const { return cloudShadowViewProjections; }
@@ -154,6 +171,7 @@ private:
     void EnsureShadersAndBuffers();
 
     rhi::ShaderHandle m_cloudShader{};
+    rhi::ShaderHandle m_cloudCompositeShader{};
     rhi::ShaderHandle m_cloudShadowShader{};
     rhi::ShaderHandle m_godRaysShader{};
     rhi::ShaderHandle m_godRaysCompositeShader{};

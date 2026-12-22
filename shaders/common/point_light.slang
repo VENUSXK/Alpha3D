@@ -3,8 +3,8 @@ module point_light;
 import pbr_brdf;
 
 public static const int MAX_POINT_LIGHTS = 3;
-static const int SPOT_SEARCH_SAMPLES = 32;
-static const int SPOT_FILTER_SAMPLES = 64;
+static const int SPOT_SEARCH_SAMPLES = 16;
+static const int SPOT_FILTER_SAMPLES = 24;
 
 public struct SpotLightGPU {
     public float4x4 shadowViewProjection;
@@ -255,8 +255,52 @@ float SampleSpotShadowPCSS(
     float2 searchRadiusUV = clamp(0.5 * lightSize / frustumSizeAtReceiver, 2.0 * texelSize, 64.0 * texelSize) * grazingFade;
     float blockerLinearSum = 0.0;
     int blockerCount = 0;
+
+    // 5-tap early-out probe (center + 4 outer corners) when not inspecting debug penumbra widths
+    if (pp.penumbraLayer < 0) {
+        const float2 kProbes[9] = {
+            float2( 0.00,  0.00),
+            float2(-0.88, -0.88), float2( 0.88, -0.88),
+            float2(-0.88,  0.88), float2( 0.88,  0.88),
+            float2(-0.40, -0.40), float2( 0.40, -0.40),
+            float2(-0.40,  0.40), float2( 0.40,  0.40)
+        };
+        int probeHits = 0;
+        float probeLinearSum = 0.0;
+        float2 probeJitter = (jitter - 0.5) * 0.22;
+        for (int p = 0; p < 5; ++p) {
+            float2 offset = (p == 0 ? float2(0.0) : (kProbes[p] + probeJitter)) * searchRadiusUV;
+            float2 uv = clamp(shadowCoords.xy + offset, 0.5 * texelSize, 1.0 - 0.5 * texelSize);
+            float2 sampleUV = (floor(uv / texelSize) + 0.5) * texelSize;
+            float sampleDepth = spotShadowMap.SampleLevel(float3(uv, float(index)), 0.0).r;
+            float reference = receiverDepth + dot(sampleUV - shadowCoords.xy, depthGradient);
+            if (sampleDepth < min(reference, 1.0)) {
+                probeLinearSum += LinearizeSpotDepth(sampleDepth, nearZ, farZ);
+                ++probeHits;
+            }
+        }
+        if (probeHits == 0) return terminatorFade;
+        if (probeHits == 5) {
+            for (int p = 5; p < 9; ++p) {
+                float2 offset = (kProbes[p] + probeJitter) * searchRadiusUV;
+                float2 uv = clamp(shadowCoords.xy + offset, 0.5 * texelSize, 1.0 - 0.5 * texelSize);
+                float2 sampleUV = (floor(uv / texelSize) + 0.5) * texelSize;
+                float sampleDepth = spotShadowMap.SampleLevel(float3(uv, float(index)), 0.0).r;
+                float reference = receiverDepth + dot(sampleUV - shadowCoords.xy, depthGradient);
+                if (sampleDepth < min(reference, 1.0)) {
+                    probeLinearSum += LinearizeSpotDepth(sampleDepth, nearZ, farZ);
+                    ++probeHits;
+                }
+            }
+            if (probeHits == 9) {
+                float zBlockerProbe = max(probeLinearSum / 9.0, nearZ);
+                if (zReceiver <= 2.0 * zBlockerProbe) return 0.0;
+            }
+        }
+    }
+
     for (int i = 0; i < SPOT_SEARCH_SAMPLES; ++i) {
-        float2 offset = (i == 2 * 8 + 4) ? float2(0.0) : SpotRectSample(i, 4, jitter) * searchRadiusUV;
+        float2 offset = (i == 0) ? float2(0.0) : SpotRectSample(i, 2, jitter) * searchRadiusUV;
         float2 uv = clamp(shadowCoords.xy + offset, 0.5 * texelSize, 1.0 - 0.5 * texelSize);
         float2 sampleUV = (floor(uv / texelSize) + 0.5) * texelSize;
         float sampleDepth = spotShadowMap.SampleLevel(float3(uv, float(index)), 0.0).r;
@@ -275,7 +319,7 @@ float SampleSpotShadowPCSS(
     float2 filterRadiusUV = clamp(0.5 * penumbraWorld / frustumSizeAtReceiver, 0.75 * texelSize, 128.0 * texelSize) * grazingFade;
     float sum = 0.0;
     for (int i = 0; i < SPOT_FILTER_SAMPLES; ++i) {
-        float2 offset = SpotRectSample(i, 8, jitter.yx) * filterRadiusUV;
+        float2 offset = SpotRectSample(i, 3, jitter.yx) * filterRadiusUV;
         float2 uv = clamp(shadowCoords.xy + offset, 0.5 * texelSize, 1.0 - 0.5 * texelSize);
         float reference = clamp(receiverDepth + dot(uv - shadowCoords.xy, depthGradient), 0.0, 1.0);
         sum += spotShadowCompare.SampleCmp(float3(uv, float(index)), reference);

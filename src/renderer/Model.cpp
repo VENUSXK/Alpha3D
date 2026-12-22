@@ -203,10 +203,12 @@ Model Model::Terrain(const char* heightTexPath, float width, float depth, float 
     return model;
 }
 
-void Model::DrawGeometry()
+void Model::DrawGeometry(bool skipFloodGlass)
 {
-    for (unsigned int i = 0; i < mMeshes.size(); i++)
+    for (unsigned int i = 0; i < mMeshes.size(); i++) {
+        if (skipFloodGlass && mMeshes[i].IsFloodGlass()) continue;
         mMeshes[i].Draw();
+    }
 }
 
 void Model::DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle overrideMaterialUbo)

@@ -64,7 +64,7 @@ struct VolumetricCloudUBO {
     int useVerticalProbability;
     int useAerialPerspective;
     int useSkyIBL;
-    int _pad0;
+    int hasSceneDepth;
 };
 
 A3_UBO(1) ConstantBuffer<VolumetricCloudUBO> g_cloud;
@@ -75,6 +75,7 @@ A3_TEX(2) Sampler2D cloudMapTex;
 A3_TEX(3) Sampler2D heightTex;
 A3_TEX(4) Sampler3D aerialPerspectiveVolume;
 A3_TEX(5) SamplerCubeArray skyIrradianceArray;
+A3_TEX(6) Sampler2D sceneDepthTex;
 
 static const float PI = 3.14159265359;
 static const float EPSILON = 0.0001;
@@ -316,7 +317,25 @@ float4 fragmentMain(VSOutput input) : SV_Target0 {
     float2 hit = calculateVolumeIntersection(rayOrigin, rayDirection);
     float t0 = max(hit.x, 0.0);
     float t1 = hit.y;
-    if (t1 <= t0) discard;
+
+    // Terminate or cull cloud ray-marching against opaque scene depth (terrain & PBR props)
+    if (g_cloud.hasSceneDepth != 0 && t1 > t0) {
+        float rawDepth = sceneDepthTex.SampleLevel(screenUV, 0.0).r;
+        if (rawDepth < 0.999995) {
+            float2 screenNDC = screenUV * 2.0 - 1.0;
+            float4 sceneViewH = mul(g_cloud.invProjection, float4(screenNDC, rawDepth, 1.0));
+            float3 sceneViewPos = sceneViewH.xyz / max(abs(sceneViewH.w), 1e-7);
+            float3 sceneWorldPos = mul(g_cloud.invView, float4(sceneViewPos, 1.0)).xyz;
+            float3 sceneLocalPos = mul(g_cloud.inverseModel, float4(sceneWorldPos, 1.0)).xyz;
+            float tScene = dot(sceneLocalPos - rayOrigin, rayDirection) / max(dot(rayDirection, rayDirection), 1e-12);
+            t1 = min(t1, tScene);
+        }
+    }
+
+    if (t1 <= t0) {
+        if (g_cloud.hasSceneDepth != 0) return float4(0.0, 0.0, 0.0, 0.0);
+        discard;
+    }
 
     CloudInvariants inv;
     inv.pixelSizePerMeter = 2.0 * abs(g_cloud.invProjection[1][1]) / max(g_cloud.viewportRect.w, 1.0);
