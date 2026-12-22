@@ -11,11 +11,14 @@
 
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
+#include <imgui_impl_vulkan.h>
 #include <imgui_internal.h>
 
 #include "core/Log.h"
 #include "core/Window.h"
 #include "rhi/RHIDevice.h"
+#include "../rhi/vulkan/VKCommandList.h"
+#include "../rhi/vulkan/VKDevice.h"
 
 #include "renderer/GTAO.h"
 #include "renderer/Camera.h"
@@ -52,12 +55,48 @@ void Editor::Init(Window* window)
 
 	this->font_name = "assets/fonts/Inter-Medium.ttf";
 	this->font_small = io.Fonts->AddFontFromFileTTF(this->font_name.c_str(), 13.f * currentScale);
-    // io.Fonts->AddFontFromFileTTF("assets/fonts/Inter-Medium.ttf", 14.0f * xscale);
 
     ImGui::GetStyle().ScaleAllSizes(currentScale);
     LOG_INFO("editor created x{} scale", currentScale);
-    ImGui_ImplGlfw_InitForOpenGL(window->GetGLFWWindow(), true);
-    ImGui_ImplOpenGL3_Init();
+
+    m_isVulkan = (rhi::HasDevice() && rhi::GetDevice().GetBackendType() == rhi::BackendType::Vulkan);
+    if (m_isVulkan) {
+        rhi::vk::VKDevice* vkDev = rhi::vk::GetVKDevice();
+        ImGui_ImplGlfw_InitForVulkan(window->GetGLFWWindow(), true);
+
+        VkFormat colorFormat = vkDev->GetSwapchainFormat();
+        VkPipelineRenderingCreateInfoKHR renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &colorFormat;
+        renderingInfo.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+        renderingInfo.stencilAttachmentFormat = VK_FORMAT_UNDEFINED;
+
+        ImGui_ImplVulkan_InitInfo initInfo{};
+        initInfo.ApiVersion = VK_API_VERSION_1_4;
+        initInfo.Instance = vkDev->GetInstance();
+        initInfo.PhysicalDevice = vkDev->GetPhysicalDevice();
+        initInfo.Device = vkDev->GetLogicalDevice();
+        initInfo.QueueFamily = vkDev->GetGraphicsQueueFamily();
+        initInfo.Queue = vkDev->GetGraphicsQueue();
+        initInfo.DescriptorPoolSize = 16;
+        initInfo.MinImageCount = std::max(2u, vkDev->GetSwapchainImageCount());
+        initInfo.ImageCount = std::max(2u, vkDev->GetSwapchainImageCount());
+        initInfo.UseDynamicRendering = true;
+        initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+        initInfo.PipelineInfoMain.PipelineRenderingCreateInfo = renderingInfo;
+
+        ImGui_ImplVulkan_Init(&initInfo);
+        vkDev->SetImGuiRenderCallback([](VkCommandBuffer vkCmd) {
+            if (ImDrawData* drawData = ImGui::GetDrawData()) {
+                ImGui_ImplVulkan_RenderDrawData(drawData, vkCmd);
+            }
+        });
+    } else {
+        ImGui_ImplGlfw_InitForOpenGL(window->GetGLFWWindow(), true);
+        ImGui_ImplOpenGL3_Init();
+    }
+    m_initialized = true;
 }
 
 void Editor::Update(const Window& window)
@@ -81,15 +120,72 @@ void Editor::Update(const Window& window)
 
 Editor::~Editor()
 {
-    ImGui_ImplOpenGL3_Shutdown();
+    if (!m_initialized) return;
+    if (m_isVulkan) {
+        if (rhi::vk::VKDevice* vkDev = rhi::vk::GetVKDevice()) {
+            vkDev->WaitIdle();
+            vkDev->SetImGuiRenderCallback({});
+        }
+        ImGui_ImplVulkan_Shutdown();
+    } else {
+        ImGui_ImplOpenGL3_Shutdown();
+    }
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
+    m_initialized = false;
 }
 
 
 
+void Editor::HandleHotkeys(Window& window) {
+    GLFWwindow* glfwWin = window.GetGLFWWindow();
+    if (!glfwWin) return;
+    const bool f1Down = (glfwGetKey(glfwWin, GLFW_KEY_F1) == GLFW_PRESS);
+    if (f1Down && !m_prevF1Down) {
+        m_uiVisible = !m_uiVisible;
+    }
+    m_prevF1Down = f1Down;
+}
+
+void Editor::DrawStatusOverlay(const char* backendLabel, int width, int height, const RenderProfiler& profiler) {
+    const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+    if (displaySize.x <= 0.0f || displaySize.y <= 0.0f) return;
+
+    const double avgMs = profiler.GetAverageWallFrameMs();
+    const double fps = avgMs > 0.0 ? (1000.0 / avgMs) : 0.0;
+
+    const float pad = 12.0f * currentScale;
+    ImGui::SetNextWindowPos(ImVec2(displaySize.x - pad, pad), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.98f, 0.82f, 0.16f, 0.94f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.72f, 0.56f, 0.04f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.06f, 0.06f, 1.0f));
+
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDecoration |
+        ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing |
+        ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoMove;
+
+    if (ImGui::Begin("##StatusOverlay", nullptr, flags)) {
+        ImGui::Text("%s | %dx%d | %.0f FPS | %.1f ms",
+            backendLabel ? backendLabel : "RHI",
+            width,
+            height,
+            fps,
+            avgMs);
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(3);
+}
+
 void Editor::BeginFrame() {
-    ImGui_ImplOpenGL3_NewFrame();
+    if (m_isVulkan) {
+        ImGui_ImplVulkan_NewFrame();
+    } else {
+        ImGui_ImplOpenGL3_NewFrame();
+    }
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 }
@@ -98,8 +194,7 @@ void Editor::BeginTerrain(Terrain& terrain) {
 }
 
 
-void Editor::BeginCamera(Camera & camera) {
-	if (!ImGui::CollapsingHeader("Camera")) return;
+void Editor::DrawCameraContent(Camera& camera) {
 	ImGui::PushID("Camera");
 	ImGui::SeparatorText("View");
 	auto fovToMm = [](float fov_deg, float sensor_diag = 43.27f) -> float {
@@ -128,8 +223,13 @@ void Editor::BeginCamera(Camera & camera) {
 	ImGui::PopID();
 }
 
+void Editor::BeginCamera(Camera & camera) {
+	if (!ImGui::CollapsingHeader("Camera")) return;
+	DrawCameraContent(camera);
+}
+
 void Editor::BeginGTAO(GTAO& gtao) {
-	if (!ImGui::CollapsingHeader("GTAO & Contact Shadows")) return;
+	if (!ImGui::CollapsingHeader("GTAO")) return;
 	ImGui::PushID("GTAO");
 	ImGui::Checkbox("Enable GTAO", &gtao.enabled);
 	ImGui::BeginDisabled(!gtao.enabled);
@@ -148,7 +248,7 @@ void Editor::BeginGTAO(GTAO& gtao) {
 }
 
 void Editor::BeginPostProcess(PostProcess& postProcess) {
-	if (!ImGui::CollapsingHeader("Post Process")) return;
+	if (!ImGui::CollapsingHeader("PostProcess")) return;
 	ImGui::PushID("Post Process");
 	ImGui::Combo("Tone Mapping", &postProcess.toneMappingMode, "Reinhard\0ACES Filmic\0");
 	ImGui::SliderFloat("Exposure", &postProcess.exposure, -10.0f, 10.0f, "%.2f EV");
@@ -166,27 +266,30 @@ void Editor::BeginPostProcess(PostProcess& postProcess) {
 	ImGui::BeginDisabled(!postProcess.enableBloom);
 	ImGui::SliderFloat("Bloom Threshold", &postProcess.bloomThreshold, 0.0f, 10.0f, "%.2f");
 	ImGui::SliderFloat("Bloom Soft Knee", &postProcess.bloomSoftKnee, 0.0f, 1.0f, "%.2f");
-	ImGui::SliderFloat("Bloom Intensity", &postProcess.bloomIntensity, 0.0f, 1.0f, "%.3f");
+	ImGui::SliderFloat("Bloom Intensity", &postProcess.bloomIntensity, 0.0f, 1.5f, "%.3f");
+	ImGui::SliderFloat("Bloom Scatter", &postProcess.bloomScatter, 0.10f, 0.95f, "%.2f");
 	ImGui::SliderFloat("Bloom Filter Radius", &postProcess.bloomFilterRadius, 0.001f, 0.025f, "%.4f");
+	ImGui::SliderFloat("Bloom Max Brightness", &postProcess.bloomMaxBrightness, 2.0f, 128.0f, "%.1f");
 	ImGui::EndDisabled();
 	ImGui::PopID();
 }
 
-void Editor::BeginCapture(Capture& capture) {
-	if (ImGui::CollapsingHeader("Capture")) {
-		ImGui::PushID("Capture");
-		const int maxTextureSize = rhi::HasDevice()
-			? static_cast<int>(rhi::GetDevice().GetCapabilities().maxTextureDimension2D)
-			: 16384;
-		ImGui::InputInt("Width", &capture.width); ImGui::InputInt("Height", &capture.height);
-		capture.width = std::clamp(capture.width, 1, maxTextureSize); capture.height = std::clamp(capture.height, 1, maxTextureSize);
-		ImGui::InputText("Output Directory", capture.outputDirectory, sizeof(capture.outputDirectory));
-		ImGui::InputText("File Name", capture.fileName, sizeof(capture.fileName));
-		ImGui::Checkbox("Show Frame", &capture.showFrame);
-		if (ImGui::Button("Capture", ImVec2(-FLT_MIN, 0.0f))) capture.Request();
-		if (!capture.GetStatus().empty()) ImGui::TextWrapped("%s", capture.GetStatus().c_str());
-		ImGui::PopID();
-	}
+void Editor::DrawCaptureContent(Capture& capture) {
+	ImGui::PushID("Capture");
+	const int maxTextureSize = rhi::HasDevice()
+		? static_cast<int>(rhi::GetDevice().GetCapabilities().maxTextureDimension2D)
+		: 16384;
+	ImGui::InputInt("Width", &capture.width); ImGui::InputInt("Height", &capture.height);
+	capture.width = std::clamp(capture.width, 1, maxTextureSize); capture.height = std::clamp(capture.height, 1, maxTextureSize);
+	ImGui::InputText("Output Directory", capture.outputDirectory, sizeof(capture.outputDirectory));
+	ImGui::InputText("File Name", capture.fileName, sizeof(capture.fileName));
+	ImGui::Checkbox("Show Frame", &capture.showFrame);
+	if (ImGui::Button("Capture", ImVec2(-FLT_MIN, 0.0f))) capture.Request();
+	if (!capture.GetStatus().empty()) ImGui::TextWrapped("%s", capture.GetStatus().c_str());
+	ImGui::PopID();
+}
+
+void Editor::DrawCaptureGuideOverlay(const Capture& capture) {
 	if (!capture.showFrame || capture.width <= 0 || capture.height <= 0) return;
 	ImVec2 displaySize = ImGui::GetIO().DisplaySize;
 	if (displaySize.x <= 0.0f || displaySize.y <= 0.0f) return;
@@ -204,6 +307,13 @@ void Editor::BeginCapture(Capture& capture) {
 	drawList->AddLine(ImVec2(frameMin.x + frameSize.x * 2.0f / 3.0f, frameMin.y), ImVec2(frameMin.x + frameSize.x * 2.0f / 3.0f, frameMax.y), frameColor);
 	drawList->AddLine(ImVec2(frameMin.x, frameMin.y + frameSize.y / 3.0f), ImVec2(frameMax.x, frameMin.y + frameSize.y / 3.0f), frameColor);
 	drawList->AddLine(ImVec2(frameMin.x, frameMin.y + frameSize.y * 2.0f / 3.0f), ImVec2(frameMax.x, frameMin.y + frameSize.y * 2.0f / 3.0f), frameColor);
+}
+
+void Editor::BeginCapture(Capture& capture) {
+	if (ImGui::CollapsingHeader("Capture")) {
+		DrawCaptureContent(capture);
+	}
+	DrawCaptureGuideOverlay(capture);
 }
 
 void Editor::BeginDetails(GameObject& game_object) {
@@ -258,11 +368,15 @@ void Editor::BeginDetails(GameObject& game_object) {
 
 void Editor::EndFrame() {
 	ImGui::Render();
-	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+	if (m_isVulkan) {
+		auto& vkCmd = static_cast<rhi::vk::VKCommandList&>(rhi::GetDevice().GetImmediateCommandList());
+		vkCmd.DrawImGuiToSwapchain();
+	} else {
+		ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+	}
 }
 
-void Editor::BeginPerformance(RenderProfiler& profiler) {
-	if (!ImGui::CollapsingHeader("Performance")) return;
+void Editor::DrawPerformanceContent(RenderProfiler& profiler) {
 	ImGui::PushID("Performance");
 	bool enabled = profiler.IsEnabled();
 	if (ImGui::Checkbox("Profiling", &enabled)) profiler.SetEnabled(enabled);
@@ -272,7 +386,7 @@ void Editor::BeginPerformance(RenderProfiler& profiler) {
 	ImGui::SameLine();
 	if (ImGui::Button("Reset")) profiler.Reset();
 	ImGui::SameLine();
-	const double averageFrameMs = profiler.GetAverageFrameCpuMs();
+	const double averageFrameMs = profiler.GetAverageWallFrameMs();
 	const double averageFps = averageFrameMs > 0.0 ? 1000.0 / averageFrameMs : 0.0;
 	ImGui::Text("Frame Avg: %.2f ms  |  FPS Avg: %.1f", averageFrameMs, averageFps);
 	auto stats = profiler.GetStats();
@@ -367,6 +481,11 @@ void Editor::BeginPerformance(RenderProfiler& profiler) {
 	ImGui::PopID();
 }
 
+void Editor::BeginPerformance(RenderProfiler& profiler) {
+	if (!ImGui::CollapsingHeader("Performance")) return;
+	DrawPerformanceContent(profiler);
+}
+
 bool Editor::HasPerformanceAffectingEdit() const
 {
 	const ImGuiContext* context = ImGui::GetCurrentContext();
@@ -391,8 +510,15 @@ bool Editor::WantCaptureKeyboard() const
 bool Editor::BeginSunLight(SunLight& sunLight) {
 	bool parametersChanged = false;
 	bool directionChanged = false;
-	if (!ImGui::CollapsingHeader("Sun & Moon Light")) return false;
+	bool orbitChanged = false;
+	if (!ImGui::CollapsingHeader("Sun")) return false;
 	ImGui::PushID("Sun Light");
+	ImGui::SeparatorText("Day / Night Cycle");
+	ImGui::Checkbox("Auto Day/Night Cycle", &sunLight.autoCycle);
+	ImGui::SliderFloat("Cycle Speed", &sunLight.cycleSpeedDegPerSec, -30.0f, 30.0f, "%.2f deg/s");
+	orbitChanged |= ImGui::SliderFloat("Orbit Angle", &sunLight.orbitAngle, 0.0f, 360.0f, "%.1f deg");
+	orbitChanged |= ImGui::DragFloat("Orbit Azimuth", &sunLight.orbitAzimuth, 0.5f, -180.0f, 180.0f, "%.1f deg");
+
 	ImGui::SeparatorText("Sun");
 	directionChanged |= ImGui::DragFloat("Longitude", &sunLight.longitude, 0.5f, -180.0f, 180.0f, "%.1f deg");
 	directionChanged |= ImGui::DragFloat("Latitude", &sunLight.latitude, 0.5f, -90.0f, 90.0f, "%.1f deg");
@@ -402,11 +528,17 @@ bool Editor::BeginSunLight(SunLight& sunLight) {
 		parametersChanged = true;
 	}
 	parametersChanged |= ImGui::SliderFloat("Intensity", &sunLight.intensity, 0.0f, 100.0f, "%.1f");
+	ImGui::SliderFloat("Disk Radius", &sunLight.diskAngularRadiusDeg, 0.25f, 3.0f, "%.2f deg");
+	ImGui::SliderFloat("Disk HDR Intensity", &sunLight.diskIntensity, 0.0f, 200.0f, "%.1f");
+	ImGui::SliderFloat("Halo Intensity", &sunLight.haloIntensity, 0.0f, 2.0f, "%.2f");
 
 	ImGui::SeparatorText("Moon");
 	parametersChanged |= ImGui::SliderFloat("Moon Intensity", &sunLight.moonIntensity, 0.0f, 5.0f, "%.2f");
 
-	if (directionChanged) {
+	if (orbitChanged) {
+		sunLight.ApplyOrbitAngle();
+		parametersChanged = true;
+	} else if (directionChanged) {
 		sunLight.UpdateDirection();
 		parametersChanged = true;
 	}
@@ -420,7 +552,7 @@ bool Editor::BeginSunLight(SunLight& sunLight) {
 
 void Editor::BeginPointLights(std::vector<PointLight>& pointLights, int& penumbraLight) {
 	if (pointLights.empty()) return;
-	if (!ImGui::CollapsingHeader("Flood Lights (LTC + Barn Doors)")) return;
+	if (!ImGui::CollapsingHeader("Lights")) return;
 	ImGui::PushID("Point Lights");
 	ImGui::RadioButton("Normal lighting", &penumbraLight, -1);
 	ImGui::TextDisabled("Penumbra in meters: red = width, green = height (1.0 = 5 m)");
@@ -447,7 +579,7 @@ void Editor::BeginPointLights(std::vector<PointLight>& pointLights, int& penumbr
 bool Editor::BeginSkyAtmosphere(SkyAtmosphere& sky) {
 	SkyAtmosphereParams& p = sky.parameters;
 	bool parametersChanged = false;
-	if (!ImGui::CollapsingHeader("Sky Atmosphere")) return false;
+	if (!ImGui::CollapsingHeader("Atmosphere")) return false;
 	ImGui::PushID("Sky Atmosphere");
 	ImGui::SeparatorText("Planet");
 	parametersChanged |= ImGui::DragFloat("Camera Height", &p.cameraHeight, 100.0f, 1.0f, 1000000.0f, "%.0f m");
@@ -484,7 +616,7 @@ bool Editor::BeginSkyAtmosphere(SkyAtmosphere& sky) {
 bool Editor::BeginVolumetricCloud(VolumetricCloud& cloud) {
 	VolumetricCloudParameters& p = cloud.parameters;
 	bool parametersChanged = false;
-	if (!ImGui::CollapsingHeader("Volumetric Cloud")) return false;
+	if (!ImGui::CollapsingHeader("Clouds")) return false;
 	ImGui::PushID("Volumetric Cloud");
 	ImGui::SeparatorText("Density");
 	parametersChanged |= ImGui::DragFloat("Density Scale", &p.densityScale, 0.005f, 0.0f, 2.0f, "%.3f");
@@ -625,8 +757,7 @@ bool IsDepthPreviewFormat(rhi::Format fmt) {
 
 } // namespace
 
-void Editor::BeginRenderGraph(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState) {
-	if (!ImGui::CollapsingHeader("RenderGraph & Debug Preview")) return;
+void Editor::DrawRenderGraphContent(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState) {
 	ImGui::PushID("RenderGraph");
 
 	ImGui::Text("Passes: %u Executed / %u Total (%u Culled)  |  Transient Pool: %u",
@@ -735,4 +866,9 @@ void Editor::BeginRenderGraph(const rg::RenderGraph& graph, rg::RGDebugPreviewSt
 	}
 
 	ImGui::PopID();
+}
+
+void Editor::BeginRenderGraph(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState) {
+	if (!ImGui::CollapsingHeader("RenderGraph")) return;
+	DrawRenderGraphContent(graph, previewState);
 }

@@ -5,13 +5,25 @@
 #include <glfw/glfw3.h>
 #include <string>
 #include <functional>
+#include "rhi/RHITypes.h"
 
 class Camera;
 
 class Window {
 public:
-    void Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title, bool visible = true);
+    void Init(
+        int width,
+        int height,
+        int monitorCenterX,
+        int monitorCenterY,
+        bool hasMonitorCenter,
+        const std::string& title,
+        bool visible = true,
+        rhi::BackendType backend = rhi::BackendType::OpenGL
+    );
     ~Window();
+
+    rhi::BackendType GetBackend() const { return m_backend; }
 
     void Update();
     void Destroy();
@@ -44,6 +56,7 @@ private:
     double last_time = 0.0f;
 
     GLFWwindow* glfw_window = nullptr;
+    rhi::BackendType m_backend = rhi::BackendType::OpenGL;
     bool is_visible = true;
     int width = 0, height = 0;
     std::string title;

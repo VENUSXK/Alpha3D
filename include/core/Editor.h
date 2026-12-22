@@ -31,10 +31,24 @@ public:
 
     void Init(Window* window);
     void Update(const Window& window);
+    void HandleHotkeys(Window& window);
+    bool IsUIVisible() const { return m_uiVisible; }
     ~Editor();
 
     void BeginFrame();
     void EndFrame();
+
+    // Top-right yellow highlighted status overlay (Backend | Resolution | FPS | ms)
+    void DrawStatusOverlay(const char* backendLabel, int width, int height, const RenderProfiler& profiler);
+    // Draws Capture composition guide lines even when Capture window is collapsed
+    void DrawCaptureGuideOverlay(const Capture& capture);
+
+    // Individual panel bodies (when hosted inside their own standalone ImGui windows)
+    void DrawPerformanceContent(RenderProfiler& profiler);
+    void DrawRenderGraphContent(const rg::RenderGraph& graph, rg::RGDebugPreviewState& previewState);
+    void DrawCameraContent(Camera& camera);
+    void DrawCaptureContent(Capture& capture);
+
     void BeginDetails(GameObject& game_object);
     void BeginHierarchy(Scene& scene);
     std::string GetFont() { return font_name; }
@@ -54,8 +68,12 @@ public:
 
 private:
 
+    bool m_isVulkan = false;
+    bool m_initialized = false;
+    bool m_uiVisible = true;
+    bool m_prevF1Down = false;
     float currentScale = 1.0f;
 
     std::string font_name;
-    ImFont* font_small;
+    ImFont* font_small = nullptr;
 };

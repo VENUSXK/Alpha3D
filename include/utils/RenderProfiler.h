@@ -47,8 +47,10 @@ public:
     std::vector<PassStats> GetStats() const;
     double GetFrameCpuMs() const { return frameCpuMs; }
     double GetFrameGpuMs() const { return frameGpuMs; }
+    double GetWallFrameMs() const { return wallFrameMs; }
     double GetAverageFrameCpuMs() const;
     double GetAverageFrameGpuMs() const;
+    double GetAverageWallFrameMs() const;
 
 private:
     friend class RenderProfileScope;
@@ -101,11 +103,15 @@ private:
     bool paused = false;
     bool frameOpen = false;
     bool discardCurrentFrame = false;
+    bool hasPrevFrameStart = false;
+    Clock::time_point prevFrameStart{};
     Clock::time_point frameStart{};
+    double wallFrameMs = 0.0;
     double frameCpuMs = 0.0;
     double frameGpuMs = 0.0;
     rhi::QueryHandle frameStartQuery{};
     rhi::QueryHandle frameEndQuery{};
+    std::deque<float> wallFrameHistory;
     std::deque<float> frameCpuHistory;
     std::vector<std::string> scopeStack;
     std::unordered_map<std::string, Record> records;

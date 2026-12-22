@@ -89,37 +89,33 @@ GLFWmonitor* Window::FindMonitorContainingPoint(int x, int y, int* monitorIndex)
     return nullptr;
 }
 
-void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY, bool hasMonitorCenter, const std::string& title, bool visible) {
-
+void Window::Init(
+    int width,
+    int height,
+    int monitorCenterX,
+    int monitorCenterY,
+    bool hasMonitorCenter,
+    const std::string& title,
+    bool visible,
+    rhi::BackendType backend
+) {
     // set window properties
-    
     glfwInit();
 
     this->width = width;
     this->height = height;
     this->title = title;
     this->is_visible = visible;
+    this->m_backend = backend;
 
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
-
-    //glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-
-    //glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
-    //glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
-    //glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
-    //glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-    
-    // GLFW init
-    glfw_window = glfwCreateWindow(this->width, this->height, this->title.c_str(), NULL, NULL);
-    if (glfw_window == NULL)
-    {
-        LOG_ERROR("Window creation failed: {}, {}x{}!", title, this->width, this->height);
-        glfwTerminate();
-        return;
+    if (backend == rhi::BackendType::Vulkan) {
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    } else {
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     }
+    glfwWindowHint(GLFW_VISIBLE, visible ? GLFW_TRUE : GLFW_FALSE);
 
     GLFWmonitor* targetMonitor = nullptr;
     if (hasMonitorCenter) {
@@ -129,7 +125,40 @@ void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY,
         targetMonitor = glfwGetPrimaryMonitor();
     }
 
-    if (targetMonitor) {
+    int monitorX = 0;
+    int monitorY = 0;
+    const bool borderlessFullscreen = visible && (targetMonitor != nullptr);
+    if (borderlessFullscreen) {
+        if (const GLFWvidmode* mode = glfwGetVideoMode(targetMonitor)) {
+            this->width = mode->width;
+            this->height = mode->height;
+            glfwWindowHint(GLFW_RED_BITS, mode->redBits);
+            glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
+            glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
+            glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
+        }
+        glfwGetMonitorPos(targetMonitor, &monitorX, &monitorY);
+        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    }
+
+    // GLFW init
+    glfw_window = glfwCreateWindow(this->width, this->height, this->title.c_str(), NULL, NULL);
+    if (glfw_window == NULL)
+    {
+        LOG_ERROR("Window creation failed: {}, {}x{}!", title, this->width, this->height);
+        glfwTerminate();
+        return;
+    }
+
+    if (borderlessFullscreen) {
+        glfwSetWindowPos(glfw_window, monitorX, monitorY);
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(glfw_window, &fbW, &fbH);
+        if (fbW > 0 && fbH > 0) {
+            this->width = fbW;
+            this->height = fbH;
+        }
+    } else if (targetMonitor) {
         int workX = 0;
         int workY = 0;
         int workWidth = 0;
@@ -141,7 +170,9 @@ void Window::Init(int width, int height, int monitorCenterX, int monitorCenterY,
         glfwSetWindowPos(glfw_window, windowX, windowY);
     }
 
-    glfwMakeContextCurrent(glfw_window);
+    if (m_backend == rhi::BackendType::OpenGL) {
+        glfwMakeContextCurrent(glfw_window);
+    }
 
     glfwSetFramebufferSizeCallback(glfw_window, framebuffer_size_callback);
     LOG_INFO("Window created: {}, {}x{}.", title, this->width, this->height);
@@ -243,7 +274,9 @@ void Window::Update() {
 
     glfwPollEvents();
     UpdateCurrentMonitor();
-    glfwSwapBuffers(this->glfw_window);
+    if (m_backend == rhi::BackendType::OpenGL) {
+        glfwSwapBuffers(this->glfw_window);
+    }
 }
 
 bool Window::ShouldClose() {

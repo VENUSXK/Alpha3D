@@ -11,11 +11,22 @@ constexpr std::size_t HistorySize = 120;
 }
 
 void RenderProfiler::BeginFrame() {
+    const Clock::time_point now = Clock::now();
+    if (hasPrevFrameStart) {
+        wallFrameMs = std::chrono::duration<double, std::milli>(now - prevFrameStart).count();
+        if (wallFrameMs > 0.0 && wallFrameMs < 5000.0) {
+            wallFrameHistory.push_back(static_cast<float>(wallFrameMs));
+            if (wallFrameHistory.size() > 30) wallFrameHistory.pop_front();
+        }
+    }
+    prevFrameStart = now;
+    hasPrevFrameStart = true;
+
     PollGpuQueries();
     if (!enabled || paused || !rhi::HasDevice()) return;
 
     for (auto& entry : records) entry.second.frameCpuMs = 0.0;
-    frameStart = Clock::now();
+    frameStart = now;
     frameStartQuery = AcquireQuery();
     frameEndQuery = AcquireQuery();
     rhi::GetDevice().GetImmediateCommandList().WriteTimestamp(frameStartQuery);
@@ -198,12 +209,20 @@ double RenderProfiler::GetAverageFrameGpuMs() const {
     return found->second.gpuTotalMs / static_cast<double>(found->second.gpuSamples);
 }
 
+double RenderProfiler::GetAverageWallFrameMs() const {
+    if (wallFrameHistory.empty()) return wallFrameMs;
+    double total = 0.0;
+    for (float value : wallFrameHistory) total += value;
+    return total / static_cast<double>(wallFrameHistory.size());
+}
+
 void RenderProfiler::Reset() {
     records.clear();
     for (PendingQuery& pending : pendingQueries) pending.discard = true;
     discardCurrentFrame = frameOpen;
     frameCpuMs = 0.0;
     frameGpuMs = 0.0;
+    wallFrameHistory.clear();
     frameCpuHistory.clear();
 }
 
@@ -219,6 +238,7 @@ void RenderProfiler::ResetFrameHistory() {
     discardCurrentFrame = frameOpen;
     frameCpuMs = 0.0;
     frameGpuMs = 0.0;
+    wallFrameHistory.clear();
     frameCpuHistory.clear();
 }
 

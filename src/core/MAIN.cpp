@@ -7,9 +7,12 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
+#include <cmath>
 #include <cstring>
 #include <string>
 
+#include "components/SkyAtmosphere.h"
+#include "components/SunLight.h"
 #include "core/Config.h"
 #include "core/Editor.h"
 #include "core/Log.h"
@@ -27,6 +30,7 @@
 #include "scene/Scene.h"
 #include "utils/RegressionSuite.h"
 #include "utils/RenderProfiler.h"
+#include "../rhi/vulkan/VKDevice.h"
 
 int main(int argc, char** argv)
 {
@@ -35,6 +39,13 @@ int main(int argc, char** argv)
     std::string captureSuiteDir;
     bool verifyRenderGraph = false;
     bool dumpGraphFirstSteadyFrame = false;
+    rhi::BackendType backend = rhi::BackendType::OpenGL;
+    int vkSmokeFrames = -1;
+#ifdef _DEBUG
+    bool enableValidation = true;
+#else
+    bool enableValidation = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--compare-suite") == 0 && i + 2 < argc) {
@@ -51,19 +62,42 @@ int main(int argc, char** argv)
         if (std::strcmp(argv[i], "--dump-rg") == 0) {
             dumpGraphFirstSteadyFrame = true;
         }
+        if (std::strcmp(argv[i], "--backend=vk") == 0 || std::strcmp(argv[i], "--backend=vulkan") == 0) {
+            backend = rhi::BackendType::Vulkan;
+        }
+        if (std::strcmp(argv[i], "--backend=gl") == 0 || std::strcmp(argv[i], "--backend=opengl") == 0) {
+            backend = rhi::BackendType::OpenGL;
+        }
+        if (std::strcmp(argv[i], "--vk-smoke-frames") == 0 && i + 1 < argc) {
+            vkSmokeFrames = std::atoi(argv[++i]);
+        }
+        if (std::strcmp(argv[i], "--validation") == 0) {
+            enableValidation = true;
+        }
     }
 
     Config::Load("config/engine.toml");
     const auto& config = Config::Get();
 
+    const bool isVulkan = (backend == rhi::BackendType::Vulkan);
     const bool headlessMode = !captureSuiteDir.empty() || verifyRenderGraph;
+    const std::string windowTitle = isVulkan
+        ? (config.window.title + " [Vulkan 1.4]")
+        : (config.window.title + " [OpenGL 4.6]");
+
     Window window;
     window.Init(config.window.width, config.window.height, config.window.monitorCenterX,
-        config.window.monitorCenterY, config.window.hasMonitorCenter, config.window.title, !headlessMode);
+        config.window.monitorCenterY, config.window.hasMonitorCenter, windowTitle, !headlessMode, backend);
     if (!window.GetGLFWWindow()) return -1;
 
-    if (!rhi::InitDevice(rhi::BackendType::OpenGL, true)) {
-        LOG_ERROR("Failed to initialize RHI OpenGL 4.6 device");
+    window.SetResizeCallback([](int w, int h) {
+        if (rhi::HasDevice()) {
+            rhi::GetDevice().OnResize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        }
+    });
+
+    if (!rhi::InitDevice(backend, enableValidation, window.GetGLFWWindow())) {
+        LOG_ERROR("Failed to initialize RHI device ({})", isVulkan ? "Vulkan 1.4" : "OpenGL 4.6");
         return -1;
     }
 
@@ -71,6 +105,7 @@ int main(int argc, char** argv)
     {
         rhi::RHIDevice& device = rhi::GetDevice();
         rhi::RHICommandList& cmd = device.GetImmediateCommandList();
+        rhi::vk::VKDevice* vkDev = isVulkan ? rhi::vk::GetVKDevice() : nullptr;
 
         Editor editor;
         editor.Init(&window);
@@ -79,8 +114,10 @@ int main(int argc, char** argv)
         RenderProfiler profiler;
         {
             cmd.Begin();
-            A3_PROFILE_PASS(profiler, "One-time/Initial Scene Load");
-            scene.Load(window);
+            {
+                A3_PROFILE_PASS(profiler, "One-time/Initial Scene Load");
+                scene.Load(window);
+            }
             cmd.End();
             device.Submit(cmd);
         }
@@ -105,6 +142,21 @@ int main(int argc, char** argv)
             cmd.End();
             device.Submit(cmd);
 
+            device.WaitIdle();
+            if (vkSmokeFrames > 0) {
+                auto stats = profiler.GetStats();
+                std::sort(stats.begin(), stats.end(), [](const auto& a, const auto& b) {
+                    return a.averageGpuMs > b.averageGpuMs;
+                });
+                LOG_INFO("[Profiler] Avg Wall: {:.2f} ms ({:.1f} FPS) | Avg GPU: {:.2f} ms | Top passes:",
+                    profiler.GetAverageWallFrameMs(),
+                    profiler.GetAverageWallFrameMs() > 0.0 ? 1000.0 / profiler.GetAverageWallFrameMs() : 0.0,
+                    profiler.GetAverageFrameGpuMs());
+                for (size_t i = 0; i < std::min<size_t>(stats.size(), 10); ++i) {
+                    LOG_INFO("  {:<36} CPU {:6.3f} ms | GPU {:6.3f} ms ({} samples)",
+                        stats[i].name, stats[i].averageCpuMs, stats[i].averageGpuMs, stats[i].gpuSamples);
+                }
+            }
             debugPreview.Shutdown();
             renderGraph.Shutdown();
             scene.Unload();
@@ -113,22 +165,41 @@ int main(int argc, char** argv)
         } else {
             uint32_t frameCounter = 0;
             while (!window.ShouldClose()) {
-                device.BeginFrame();
-                cmd.Begin();
-                profiler.BeginFrame();
-                Time::Update();
-                editor.Update(window);
-                editor.BeginFrame();
+                if (vkSmokeFrames > 0 && static_cast<int>(frameCounter) >= vkSmokeFrames) {
+                    break;
+                }
 
                 int framebufferWidth = 0, framebufferHeight = 0;
                 glfwGetFramebufferSize(window.GetGLFWWindow(), &framebufferWidth, &framebufferHeight);
+
+                // Run offscreen Capture outside the Swapchain frame scope so Vulkan ReadTextureData flushes cleanly
+                if (capture.HasPendingRequest() && framebufferWidth > 0 && framebufferHeight > 0) {
+                    cmd.Begin();
+                    capture.CaptureFrame(scene, camera, postProcess, profiler, framebufferWidth, framebufferHeight);
+                    cmd.End();
+                    device.Submit(cmd);
+                }
+
+                device.BeginFrame();
+                if (isVulkan && (!vkDev || !vkDev->HasActiveSwapchainFrame())) {
+                    window.Update();
+                    continue;
+                }
+
+                cmd.Begin();
+                profiler.BeginFrame();
+                Time::Update();
+                if (scene.GetSunLight().UpdateCycle(Time::DeltaTime())) {
+                    scene.GetAtmosphere().MarkSunDirty();
+                }
+                editor.Update(window);
+                editor.HandleHotkeys(window);
+                editor.BeginFrame();
+
+                window.ProcessKeyboardInput();
                 camera.ProcessEditorInput(&window, !editor.Hover() && !editor.WantCaptureKeyboard());
 
                 if (framebufferWidth > 0 && framebufferHeight > 0) {
-                    if (capture.HasPendingRequest()) {
-                        capture.CaptureFrame(scene, camera, postProcess, profiler, framebufferWidth, framebufferHeight);
-                    }
-
                     camera.SetProjection(camera.GetFov(), static_cast<float>(framebufferWidth) / static_cast<float>(framebufferHeight));
                     const glm::mat4 unjitteredProjection = camera.GetProjection();
                     if (postProcess.enableTAA) {
@@ -164,41 +235,113 @@ int main(int argc, char** argv)
 
                     renderGraph.Execute(cmd, &profiler);
                     camera.SetProjection(unjitteredProjection);
-                    ++frameCounter;
                 }
 
-                cmd.End();
-                device.Submit(cmd);
-
-                // Editor (ImGui renders on top of default backbuffer)
-                {
+                auto drawEditorPanel = [&]() {
                     A3_PROFILE_PASS(profiler, "Editor UI");
-                    ImGui::SetNextWindowSize(ImVec2(520.0f, 760.0f), ImGuiCond_FirstUseEver);
-                    if (ImGui::Begin("Editor")) {
-                        editor.BeginPerformance(profiler);
-                        editor.BeginRenderGraph(renderGraph, debugPreviewState);
-                        editor.BeginCamera(camera);
-                        editor.BeginPostProcess(postProcess);
-                        editor.BeginCapture(capture);
-                        scene.RenderEditor(editor);
-                        if (editor.HasPerformanceAffectingEdit()) profiler.ResetFrameHistory();
+                    if (editor.IsUIVisible()) {
+                        const char* backendLabel = isVulkan ? "Vulkan 1.4" : "OpenGL 4.6";
+                        editor.DrawStatusOverlay(backendLabel, framebufferWidth, framebufferHeight, profiler);
+                        editor.DrawCaptureGuideOverlay(capture);
+
+                        const float uiScale = std::max(window.GetCurrentScale(), 1.0f);
+                        const float startX = 12.0f * uiScale;
+                        const float startY = 12.0f * uiScale;
+                        const float rowStep = 28.0f * uiScale;
+                        const float defaultPanelW = 420.0f * uiScale;
+                        const float defaultPanelH = 460.0f * uiScale;
+
+                        auto setupCollapsedPanel = [&](int slotIndex, float w, float h) {
+                            ImGui::SetNextWindowPos(ImVec2(startX, startY + rowStep * static_cast<float>(slotIndex)), ImGuiCond_FirstUseEver);
+                            ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
+                            ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+                        };
+
+                        setupCollapsedPanel(0, 520.0f * uiScale, 420.0f * uiScale);
+                        if (ImGui::Begin("Performance")) {
+                            editor.DrawPerformanceContent(profiler);
+                        }
+                        ImGui::End();
+
+                        setupCollapsedPanel(1, defaultPanelW, 560.0f * uiScale);
+                        if (ImGui::Begin("Features")) {
+                            scene.RenderFeaturesEditor(editor, postProcess);
+                            if (editor.HasPerformanceAffectingEdit()) profiler.ResetFrameHistory();
+                        }
+                        ImGui::End();
+
+                        setupCollapsedPanel(2, 340.0f * uiScale, 240.0f * uiScale);
+                        if (ImGui::Begin("Camera")) {
+                            editor.DrawCameraContent(camera);
+                        }
+                        ImGui::End();
+
+                        setupCollapsedPanel(3, 340.0f * uiScale, 250.0f * uiScale);
+                        if (ImGui::Begin("Capture")) {
+                            editor.DrawCaptureContent(capture);
+                        }
+                        ImGui::End();
+
+                        setupCollapsedPanel(4, 460.0f * uiScale, 420.0f * uiScale);
+                        if (ImGui::Begin("RenderGraph")) {
+                            editor.DrawRenderGraphContent(renderGraph, debugPreviewState);
+                        }
+                        ImGui::End();
+
+                        setupCollapsedPanel(5, 360.0f * uiScale, 400.0f * uiScale);
+                        if (ImGui::Begin("Scene")) {
+                            scene.RenderSceneEditor(editor);
+                        }
+                        ImGui::End();
                     }
-                    ImGui::End();
                     editor.EndFrame();
+                };
+
+                if (isVulkan) {
+                    // Record ImGui Dynamic Rendering & frame-end timestamp onto Swapchain BEFORE cmd.End()
+                    drawEditorPanel();
+                    profiler.EndFrame();
+                    cmd.End();
+                    device.Submit(cmd);
+                    device.EndFrame();
+                    window.Update();
+                } else {
+                    cmd.End();
+                    device.Submit(cmd);
+                    drawEditorPanel();
+                    {
+                        A3_PROFILE_PASS(profiler, "Present");
+                        window.Update();
+                    }
+                    profiler.EndFrame();
+                    device.EndFrame();
                 }
 
-                {
-                    A3_PROFILE_PASS(profiler, "Present");
-                    window.Update();
-                }
-                profiler.EndFrame();
-                device.EndFrame();
+                ++frameCounter;
             }
 
+            device.WaitIdle();
+            if (vkSmokeFrames > 0) {
+                auto stats = profiler.GetStats();
+                std::sort(stats.begin(), stats.end(), [](const auto& a, const auto& b) {
+                    return a.averageGpuMs > b.averageGpuMs;
+                });
+                LOG_INFO("[Profiler] Avg Wall: {:.2f} ms ({:.1f} FPS) | Avg GPU: {:.2f} ms | Top passes:",
+                    profiler.GetAverageWallFrameMs(),
+                    profiler.GetAverageWallFrameMs() > 0.0 ? 1000.0 / profiler.GetAverageWallFrameMs() : 0.0,
+                    profiler.GetAverageFrameGpuMs());
+                for (size_t i = 0; i < std::min<size_t>(stats.size(), 10); ++i) {
+                    LOG_INFO("  {:<36} CPU {:6.3f} ms | GPU {:6.3f} ms ({} samples)",
+                        stats[i].name, stats[i].averageCpuMs, stats[i].averageGpuMs, stats[i].gpuSamples);
+                }
+            }
             debugPreview.Shutdown();
             renderGraph.Shutdown();
             scene.Unload();
             profiler.Shutdown();
+            if (isVulkan) {
+                LOG_INFO("[Vulkan M5] Clean exit after {} full-scene frames", frameCounter);
+            }
         }
 
         DefaultTextures::Shutdown();
