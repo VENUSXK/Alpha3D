@@ -5,12 +5,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$srcRoot  = Join-Path $repoRoot "shaders_slang"
+$srcRoot  = Join-Path $repoRoot "shaders"
 $commDir  = Join-Path $srcRoot  "common"
 $outRoot  = Join-Path $repoRoot "generated\shaders"
 
 if (-not (Test-Path $srcRoot)) {
-    Write-Host "[Slang] No shaders_slang directory yet; skipping."
+    Write-Host "[Slang] No shaders directory yet; skipping."
     exit 0
 }
 
@@ -41,7 +41,7 @@ if (-not (Test-Path $versionStampPath)) {
     }
 }
 
-# Track newest timestamp among shared modules/headers in shaders_slang/common/
+# Track newest timestamp among shared modules/headers in shaders/common/
 $latestCommonTime = [datetime]::MinValue
 if (Test-Path $commDir) {
     Get-ChildItem -Path $commDir -Recurse -File | ForEach-Object {
@@ -123,6 +123,8 @@ foreach ($file in $shaderFiles) {
         $raw = Get-Content -Path $glslFile -Raw
         $fixed = $raw -replace '\bgl_VertexIndex\b', 'gl_VertexID' `
                       -replace '\bgl_InstanceIndex\b', 'gl_InstanceID' `
+                      -replace '#extension\s+GL_EXT_control_flow_attributes\s*:\s*require\s*\r?\n?', '' `
+                      -replace '\[\[(?:dont_)?unroll\]\]\s*', '' `
                       -replace ',\s*set\s*=\s*\d+', ''
         if ($fixed -match 'layout\(row_major\) uniform;') {
             $fixed = $fixed -replace 'layout\(std140\) uniform ', 'layout(std140, row_major) uniform '

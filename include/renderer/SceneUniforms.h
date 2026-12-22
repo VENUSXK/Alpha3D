@@ -4,7 +4,7 @@
 #include <glm/glm.hpp>
 
 // Shared C++ std140-aligned mirrors of Slang ConstantBuffer & PushConstant structs
-// (defined in shaders_slang/common/{sky_ibl,surface_shadow,point_light,gtao_sampling,aerial_perspective,scene_frame}.slang)
+// (defined in shaders/common/{sky_ibl,surface_shadow,point_light,gtao_sampling,aerial_perspective,scene_frame}.slang)
 
 struct alignas(16) SkyIBLParamsGPU {
     glm::mat4 skyRotation{ 1.0f };
