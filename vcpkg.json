@@ -8,11 +8,14 @@
       "name": "imgui",
       "features": [
         "glfw-binding",
-        "opengl3-binding"
+        "opengl3-binding",
+        "vulkan-binding"
       ]
     },
     "spdlog",
     "stb",
-    "tomlplusplus"
+    "tomlplusplus",
+    "vk-bootstrap",
+    "vulkan-memory-allocator"
   ]
 }

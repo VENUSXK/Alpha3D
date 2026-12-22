@@ -150,7 +150,22 @@
     <ClCompile Include="src\rhi\opengl\GLDevice.cpp">
       <Filter>Source\RHI</Filter>
     </ClCompile>
+    <ClCompile Include="src\rhi\ShaderReflection.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
     <ClCompile Include="src\rhi\opengl\GLCommandList.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\vulkan\VKCommandList.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\vulkan\VKDescriptorHeap.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\vulkan\VKDevice.cpp">
+      <Filter>Source\RHI</Filter>
+    </ClCompile>
+    <ClCompile Include="src\rhi\vulkan\VKShaderCache.cpp">
       <Filter>Source\RHI</Filter>
     </ClCompile>
     <ClCompile Include="src\rendergraph\RenderGraph.cpp">
@@ -346,6 +361,9 @@
     <ClInclude Include="include\renderer\PostProcess.h">
       <Filter>Headers\Renderer</Filter>
     </ClInclude>
+    <ClInclude Include="include\renderer\SceneUniforms.h">
+      <Filter>Headers\Renderer</Filter>
+    </ClInclude>
     <ClInclude Include="include\renderer\Shader.h">
       <Filter>Headers\Renderer</Filter>
     </ClInclude>
@@ -400,6 +418,9 @@
     <ClInclude Include="include\rhi\RHIDevice.h">
       <Filter>Headers\RHI</Filter>
     </ClInclude>
+    <ClInclude Include="include\rhi\ShaderReflection.h">
+      <Filter>Headers\RHI</Filter>
+    </ClInclude>
     <ClInclude Include="src\rhi\opengl\GLConversions.h">
       <Filter>Source\RHI</Filter>
     </ClInclude>
@@ -407,6 +428,21 @@
       <Filter>Source\RHI</Filter>
     </ClInclude>
     <ClInclude Include="src\rhi\opengl\GLCommandList.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\vulkan\VKCommandList.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\vulkan\VKConversions.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\vulkan\VKDescriptorHeap.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\vulkan\VKDevice.h">
+      <Filter>Source\RHI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\rhi\vulkan\VKShaderCache.h">
       <Filter>Source\RHI</Filter>
     </ClInclude>
     <ClInclude Include="include\components\SkyAtmosphere.h">
