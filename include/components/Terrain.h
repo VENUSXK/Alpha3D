@@ -1,25 +1,28 @@
 #pragma once
-#include <memory>
-#include "renderer/Model.h"
-#include "renderer/Shader.h"
 
-class Camera;
+#include <memory>
+
+#include "renderer/Model.h"
+#include "rhi/RHITypes.h"
+
+namespace rhi {
+class RHICommandList;
+}
+
 class GameObject;
-class IBL;
-class RenderProfiler;
 class Scene;
-class SkyAtmosphere;
-class SunLight;
 
 class Terrain {
 public:
+    ~Terrain();
+
     void Load(Scene& scene);
-    void Render(Camera& camera, const IBL& lighting, const SkyAtmosphere& atmosphere, const SunLight& sunLight, rhi::TextureHandle aerialPerspectiveTex);
+    void Render(rhi::RHICommandList& cmd);
     void Unload();
     GameObject* GetGameObject() const { return terrainObject; }
-    Shader terrainShader = Shader("shaders/terrain/terrain.vert", "shaders/terrain/terrain.frag");
 
 private:
+    rhi::ShaderHandle m_terrainShader{};
     std::unique_ptr<Model> terrainModel;
     GameObject* terrainObject = nullptr;
 };

@@ -361,48 +361,12 @@ void GLCommandList::BindUniformBuffer(uint32_t slot, BufferHandle buffer, std::s
     );
 }
 
-void GLCommandList::PushConstants(ShaderStage /*stages*/, const void* /*data*/, std::size_t /*size*/, std::size_t /*offset*/) {
-    // Populated in M3 when Slang maps push constants to dedicated UBO slot 0 in OpenGL
-}
-
-void GLCommandList::SetUniformBool(const char* name, bool value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform1i(m_currentProgramId, loc, value ? 1 : 0);
-}
-
-void GLCommandList::SetUniformInt(const char* name, int value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform1i(m_currentProgramId, loc, value);
-}
-
-void GLCommandList::SetUniformFloat(const char* name, float value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform1f(m_currentProgramId, loc, value);
-}
-
-void GLCommandList::SetUniformVec2(const char* name, const glm::vec2& value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform2fv(m_currentProgramId, loc, 1, glm::value_ptr(value));
-}
-
-void GLCommandList::SetUniformVec3(const char* name, const glm::vec3& value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform3fv(m_currentProgramId, loc, 1, glm::value_ptr(value));
-}
-
-void GLCommandList::SetUniformVec4(const char* name, const glm::vec4& value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniform4fv(m_currentProgramId, loc, 1, glm::value_ptr(value));
-}
-
-void GLCommandList::SetUniformMat3(const char* name, const glm::mat3& value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniformMatrix3fv(m_currentProgramId, loc, 1, GL_FALSE, glm::value_ptr(value));
-}
-
-void GLCommandList::SetUniformMat4(const char* name, const glm::mat4& value) {
-    const GLint loc = m_device.GetUniformLocation(m_currentShader, name);
-    if (loc >= 0) glProgramUniformMatrix4fv(m_currentProgramId, loc, 1, GL_FALSE, glm::value_ptr(value));
+void GLCommandList::PushConstants(ShaderStage /*stages*/, const void* data, std::size_t size, std::size_t offset) {
+    if (!data || size == 0 || offset + size > GLDevice::kMaxPushConstantBytes) return;
+    const GLuint ubo = m_device.GetPushConstantUBO();
+    if (!ubo) return;
+    glNamedBufferSubData(ubo, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(size), data);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 0, static_cast<GLsizeiptr>(GLDevice::kMaxPushConstantBytes));
 }
 
 void GLCommandList::Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {

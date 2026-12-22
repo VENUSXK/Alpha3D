@@ -1,12 +1,16 @@
 #pragma once
 
 #include "renderer/Model.h"
-#include "renderer/Shader.h"
+#include "renderer/SceneUniforms.h"
 #include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
 
 namespace rg {
 class RenderGraph;
+}
+
+namespace rhi {
+class RHICommandList;
 }
 
 class Scene;
@@ -43,7 +47,8 @@ public:
         rg::RGTextureHandle& outSkyIrradianceArray,
         rg::RGTextureHandle& outSkyPrefilterArray
     );
-    void Bind(Shader& shader, const SunLight& sunLight) const;
+    void FillSkyIBLParams(const SunLight& sunLight, SkyIBLParamsGPU& outParams) const;
+    void BindMainPassTextures(rhi::RHICommandList& cmd) const;
     void BindSkyIrradianceArray(unsigned int slot) const;
     static float LatitudeToSlice(float latitude);
     static float SliceToLatitude(int sliceIndex);
@@ -61,6 +66,7 @@ public:
     void Unload();
 
 private:
+    void EnsureShadersAndBuffers();
     void EnsureQuadBuffer();
     void DrawFullscreenQuad();
     void BakeBRDFLUT();
@@ -71,9 +77,9 @@ private:
     float bakedSkyReferenceIntensity = 10.0f;
     Model cubeModel = Model::Cube();
 
-    Shader irradiance_shader{ "shaders/pbr/irradiance_convolution.vert", "shaders/pbr/irradiance_convolution.frag" };
-    Shader prefilter_shader{ "shaders/pbr/prefilter_convolution.vert", "shaders/pbr/prefilter_convolution.frag" };
-    Shader brdf_integrate_shader{ "shaders/pbr/brdf_integrate.vert", "shaders/pbr/brdf_integrate.frag" };
-
+    rhi::ShaderHandle m_irradianceShader{};
+    rhi::ShaderHandle m_prefilterShader{};
+    rhi::ShaderHandle m_brdfIntegrateShader{};
+    rhi::BufferHandle m_convUbo{};
     rhi::BufferHandle m_quadVbo{};
 };

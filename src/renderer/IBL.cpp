@@ -11,7 +11,6 @@
 #include "renderer/Camera.h"
 #include "renderer/ltc_matrix.hpp"
 #include "renderer/Model.h"
-#include "renderer/Shader.h"
 #include "renderer/ShaderBindings.h"
 #include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
@@ -19,6 +18,53 @@
 #include "rhi/RHIResources.h"
 #include "scene/Scene.h"
 #include "utils/RenderProfiler.h"
+
+namespace {
+
+struct alignas(16) ConvolutionUBO {
+    glm::mat4 projection{ 1.0f };
+};
+static_assert(sizeof(ConvolutionUBO) == 64, "ConvolutionUBO std140 check");
+
+struct alignas(16) PrefilterPushData {
+    glm::mat4 view{ 1.0f };
+    float roughness = 0.0f;
+    float _pad0 = 0.0f;
+    float _pad1 = 0.0f;
+    float _pad2 = 0.0f;
+};
+static_assert(sizeof(PrefilterPushData) == 80 && sizeof(PrefilterPushData) <= 128, "PrefilterPushData size check");
+
+} // namespace
+
+void IBL::EnsureShadersAndBuffers() {
+    if (!rhi::HasDevice()) return;
+    rhi::RHIDevice& device = rhi::GetDevice();
+
+    if (!m_irradianceShader) {
+        m_irradianceShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("pbr/irradiance_convolution", "IBL_IrradianceConvolution")
+        );
+    }
+    if (!m_prefilterShader) {
+        m_prefilterShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("pbr/prefilter_convolution", "IBL_PrefilterConvolution")
+        );
+    }
+    if (!m_brdfIntegrateShader) {
+        m_brdfIntegrateShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("pbr/brdf_integrate", "IBL_BRDFIntegrate")
+        );
+    }
+    if (!m_convUbo) {
+        rhi::BufferDesc desc{};
+        desc.size = sizeof(ConvolutionUBO);
+        desc.usage = rhi::BufferUsage::Uniform;
+        desc.memoryUsage = rhi::MemoryUsage::HostVisible;
+        desc.debugName = "IBL_ConvolutionUBO";
+        m_convUbo = device.CreateBuffer(desc);
+    }
+}
 
 void IBL::EnsureQuadBuffer() {
     if (m_quadVbo || !rhi::HasDevice()) return;
@@ -57,6 +103,7 @@ void IBL::DrawFullscreenQuad() {
 }
 
 void IBL::BakeBRDFLUT() {
+    EnsureShadersAndBuffers();
     rhi::RHIDevice& device = rhi::GetDevice();
     rhi::RHICommandList& cmd = device.GetImmediateCommandList();
 
@@ -89,7 +136,7 @@ void IBL::BakeBRDFLUT() {
     cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
     cmd.SetBlendState({ false });
     cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
-    brdf_integrate_shader.use();
+    cmd.BindShader(m_brdfIntegrateShader);
     DrawFullscreenQuad();
     cmd.EndRendering();
 
@@ -105,6 +152,7 @@ void IBL::BakeBRDFLUT() {
 }
 
 void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
+    EnsureShadersAndBuffers();
     constexpr uint32_t captureSize = 1024;
     constexpr uint32_t prefilterResolution = 1024;
     constexpr uint32_t maxMipLevels = 5;
@@ -130,7 +178,7 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
         desc.format = rhi::Format::RGB16F;
         desc.width = captureSize;
         desc.height = captureSize;
-        desc.mipLevels = 0; // Full mip chain for prefilter importance sampling
+        desc.mipLevels = 0;
         desc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
         desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
         desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
@@ -199,6 +247,9 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
         device.UpdateTextureSampler(envCubemap, mipSampler);
     }
 
+    const ConvolutionUBO convUbo{ captureProjection };
+    device.UpdateBuffer(m_convUbo, 0, sizeof(convUbo), &convUbo);
+
     // Stage 2: Irradiance Cubemap
     if (irradianceMap) device.DestroyTexture(irradianceMap);
     {
@@ -222,9 +273,8 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
     cmd.SetBlendState({ false });
     cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
 
-    irradiance_shader.use();
-    irradiance_shader.setInt("environmentMap", 0);
-    irradiance_shader.setMat4("projection", captureProjection);
+    cmd.BindShader(m_irradianceShader);
+    cmd.BindUniformBuffer(1, m_convUbo, 0, sizeof(ConvolutionUBO));
     cmd.BindTexture(0, envCubemap);
 
     for (uint32_t face = 0; face < 6; ++face) {
@@ -241,8 +291,8 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
         renderInfo.colorAttachments = { colorAtt };
 
         cmd.BeginRendering(renderInfo);
-        irradiance_shader.setMat4("view", captureViews[face]);
-        cubeModel.Draw(irradiance_shader);
+        cmd.PushConstants(rhi::ShaderStage::Vertex, &captureViews[face], sizeof(glm::mat4));
+        cubeModel.DrawGeometry();
         cmd.EndRendering();
     }
 
@@ -266,15 +316,13 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
         prefilterMap = device.CreateTexture(desc);
     }
 
-    prefilter_shader.use();
-    prefilter_shader.setInt("environmentMap", 0);
-    prefilter_shader.setMat4("projection", captureProjection);
+    cmd.BindShader(m_prefilterShader);
+    cmd.BindUniformBuffer(1, m_convUbo, 0, sizeof(ConvolutionUBO));
     cmd.BindTexture(0, envCubemap);
 
     for (uint32_t mip = 0; mip < maxMipLevels; ++mip) {
         const uint32_t mipSize = prefilterResolution >> mip;
         const float roughness = static_cast<float>(mip) / static_cast<float>(maxMipLevels - 1);
-        prefilter_shader.setFloat("roughness", roughness);
         for (uint32_t face = 0; face < 6; ++face) {
             rhi::RenderingAttachmentDesc colorAtt{};
             colorAtt.texture = prefilterMap;
@@ -288,12 +336,35 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
             renderInfo.renderArea = { 0, 0, mipSize, mipSize };
             renderInfo.colorAttachments = { colorAtt };
 
+            PrefilterPushData push{};
+            push.view = captureViews[face];
+            push.roughness = roughness;
+
             cmd.BeginRendering(renderInfo);
-            prefilter_shader.setMat4("view", captureViews[face]);
-            cubeModel.Draw(prefilter_shader);
+            cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
+            cubeModel.DrawGeometry();
             cmd.EndRendering();
         }
     }
+
+    cmd.Barrier({
+        irradianceMap,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
+    cmd.Barrier({
+        prefilterMap,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
 
     // Stage 4: BRDF LUT
     BakeBRDFLUT();
@@ -301,18 +372,14 @@ void IBL::Render(Scene& scene, Camera& camera, RenderProfiler& profiler) {
     dirty = false;
 }
 
-void IBL::Bind(Shader& shader, const SunLight& sunLight) const {
-    shader.use();
-
+void IBL::FillSkyIBLParams(const SunLight& sunLight, SkyIBLParamsGPU& outParams) const {
     const float invRefIntensity = 1.0f / glm::max(bakedSkyReferenceIntensity, 0.001f);
 
     const float skySlice = LatitudeToSlice(sunLight.latitude);
     const float skySlice0 = glm::floor(skySlice);
     const float skySlice1 = glm::min(skySlice0 + 1.0f, static_cast<float>(SKY_IBL_SLICES - 1));
     const float skySliceBlend = skySlice - skySlice0;
-    const glm::mat3 skyIblRotation = glm::mat3(
-        glm::rotate(glm::mat4(1.0f), glm::radians(sunLight.longitude), glm::vec3(0.0f, 1.0f, 0.0f))
-    );
+    const glm::mat4 skyIblRotation = glm::rotate(glm::mat4(1.0f), glm::radians(sunLight.longitude), glm::vec3(0.0f, 1.0f, 0.0f));
     const float sunHorizonFade = glm::smoothstep(-6.0f, -2.0f, sunLight.latitude);
     const glm::vec3 skyIblScale = sunLight.baseColor * (sunLight.intensity * invRefIntensity * sunHorizonFade);
 
@@ -320,40 +387,29 @@ void IBL::Bind(Shader& shader, const SunLight& sunLight) const {
     const float moonSlice0 = glm::floor(moonSlice);
     const float moonSlice1 = glm::min(moonSlice0 + 1.0f, static_cast<float>(SKY_IBL_SLICES - 1));
     const float moonSliceBlend = moonSlice - moonSlice0;
-    const glm::mat3 moonIblRotation = glm::mat3(
-        glm::rotate(glm::mat4(1.0f), glm::radians(sunLight.moonLongitude), glm::vec3(0.0f, 1.0f, 0.0f))
-    );
+    const glm::mat4 moonIblRotation = glm::rotate(glm::mat4(1.0f), glm::radians(sunLight.moonLongitude), glm::vec3(0.0f, 1.0f, 0.0f));
     const float moonHorizonFade = sunLight.enableMoon ? glm::smoothstep(-6.0f, -2.0f, sunLight.moonLatitude) : 0.0f;
     const glm::vec3 moonIblScale = sunLight.moonBaseColor * (sunLight.moonIntensity * invRefIntensity * moonHorizonFade);
 
-    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    outParams = SkyIBLParamsGPU{};
+    outParams.skyRotation = skyIblRotation;
+    outParams.moonRotation = moonIblRotation;
+    outParams.skyScale = skyIblScale;
+    outParams.skySlice0 = skySlice0;
+    outParams.skySlice1 = skySlice1;
+    outParams.skyBlend = skySliceBlend;
+    outParams.moonSlice0 = moonSlice0;
+    outParams.moonSlice1 = moonSlice1;
+    outParams.moonScale = moonIblScale;
+    outParams.moonBlend = moonSliceBlend;
+}
 
-    shader.setInt("skyIrradianceArray", static_cast<int>(ShaderBindings::MainPass::kSkyIrradianceArray));
+void IBL::BindMainPassTextures(rhi::RHICommandList& cmd) const {
     cmd.BindTexture(ShaderBindings::MainPass::kSkyIrradianceArray, skyIrradianceArray);
-
-    shader.setInt("skyPrefilterArray", static_cast<int>(ShaderBindings::MainPass::kSkyPrefilterArray));
     cmd.BindTexture(ShaderBindings::MainPass::kSkyPrefilterArray, skyPrefilterArray);
-
-    shader.setInt("brdfLUT", static_cast<int>(ShaderBindings::MainPass::kBrdfLUT));
     cmd.BindTexture(ShaderBindings::MainPass::kBrdfLUT, brdfLUTTexture);
-
-    shader.setInt("ltc1", static_cast<int>(ShaderBindings::MainPass::kLTC1));
     cmd.BindTexture(ShaderBindings::MainPass::kLTC1, ltc1Texture);
-
-    shader.setInt("ltc2", static_cast<int>(ShaderBindings::MainPass::kLTC2));
     cmd.BindTexture(ShaderBindings::MainPass::kLTC2, ltc2Texture);
-
-    shader.setFloat("skyIblSlice0", skySlice0);
-    shader.setFloat("skyIblSlice1", skySlice1);
-    shader.setFloat("skyIblBlend", skySliceBlend);
-    shader.setMat3("skyIblRotation", skyIblRotation);
-    shader.setVec3("skyIblScale", skyIblScale);
-
-    shader.setFloat("moonIblSlice0", moonSlice0);
-    shader.setFloat("moonIblSlice1", moonSlice1);
-    shader.setFloat("moonIblBlend", moonSliceBlend);
-    shader.setMat3("moonIblRotation", moonIblRotation);
-    shader.setVec3("moonIblScale", moonIblScale);
 }
 
 float IBL::SliceToLatitude(int sliceIndex) {
@@ -376,6 +432,7 @@ void IBL::BindSkyIrradianceArray(unsigned int slot) const {
 
 void IBL::EnsurePersistentResources() {
     if (!rhi::HasDevice()) return;
+    EnsureShadersAndBuffers();
     rhi::RHIDevice& device = rhi::GetDevice();
 
     constexpr uint32_t irradianceSize = 32;
@@ -547,7 +604,7 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
     tempCubeDesc.format = rhi::Format::RGB16F;
     tempCubeDesc.width = skyCaptureSize;
     tempCubeDesc.height = skyCaptureSize;
-    tempCubeDesc.mipLevels = 0; // Full mip chain for prefilter importance sampling
+    tempCubeDesc.mipLevels = 0;
     tempCubeDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
     tempCubeDesc.defaultSampler.minFilter = rhi::FilterMode::Linear;
     tempCubeDesc.defaultSampler.magFilter = rhi::FilterMode::Linear;
@@ -567,6 +624,9 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
         glm::lookAt(glm::vec3(0), glm::vec3( 0, 0, 1), glm::vec3(0,-1, 0)),
         glm::lookAt(glm::vec3(0), glm::vec3( 0, 0,-1), glm::vec3(0,-1, 0)),
     };
+
+    const ConvolutionUBO convUbo{ captureProjection };
+    device.UpdateBuffer(m_convUbo, 0, sizeof(convUbo), &convUbo);
 
     Camera captureCamera = camera;
     captureCamera.SetPosition(glm::vec3(0.0f));
@@ -588,7 +648,7 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
     for (int slice = 0; slice < SKY_IBL_SLICES; ++slice) {
         tempSun.latitude = SliceToLatitude(slice);
         tempSun.UpdateDirection();
-        atmosphere.MarkParametersDirty();
+        atmosphere.MarkSunDirty();
         atmosphere.RefreshLUTsIfDirty(tempSun);
 
         // 1) Render pure sky-atmosphere into temp cubemap
@@ -607,16 +667,15 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
 
             captureCamera.SetDirection(captureViews[face]);
             cmd.BeginRendering(renderInfo);
-            atmosphere.RecordSkyDraw(captureCamera, tempSun, true, false, {}, glm::mat4(1.0f), {}, false, nullptr, 1.0f, 0.0f);
+            atmosphere.RecordSkyDraw(captureCamera, tempSun, true, false, {}, glm::mat4(1.0f), {}, false, nullptr, 1.0f, 0.0f, /*isIBLBake=*/true);
             cmd.EndRendering();
         }
 
         cmd.GenerateMipmaps(tempSkyCubemap);
 
         // 2) Convolve into skyIrradianceArray layer (slice * 6 + face)
-        irradiance_shader.use();
-        irradiance_shader.setInt("environmentMap", 0);
-        irradiance_shader.setMat4("projection", captureProjection);
+        cmd.BindShader(m_irradianceShader);
+        cmd.BindUniformBuffer(1, m_convUbo, 0, sizeof(ConvolutionUBO));
         cmd.BindTexture(0, tempSkyCubemap);
 
         for (uint32_t face = 0; face < 6; ++face) {
@@ -633,21 +692,19 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
             renderInfo.colorAttachments = { colorAtt };
 
             cmd.BeginRendering(renderInfo);
-            irradiance_shader.setMat4("view", captureViews[face]);
-            cubeModel.Draw(irradiance_shader);
+            cmd.PushConstants(rhi::ShaderStage::Vertex, &captureViews[face], sizeof(glm::mat4));
+            cubeModel.DrawGeometry();
             cmd.EndRendering();
         }
 
         // 3) Convolve specular prefilter into skyPrefilterArray
-        prefilter_shader.use();
-        prefilter_shader.setInt("environmentMap", 0);
-        prefilter_shader.setMat4("projection", captureProjection);
+        cmd.BindShader(m_prefilterShader);
+        cmd.BindUniformBuffer(1, m_convUbo, 0, sizeof(ConvolutionUBO));
         cmd.BindTexture(0, tempSkyCubemap);
 
         for (uint32_t mip = 0; mip < maxMipLevels; ++mip) {
             const uint32_t mipSize = prefilterSize >> mip;
             const float roughness = static_cast<float>(mip) / static_cast<float>(maxMipLevels - 1);
-            prefilter_shader.setFloat("roughness", roughness);
             for (uint32_t face = 0; face < 6; ++face) {
                 rhi::RenderingAttachmentDesc colorAtt{};
                 colorAtt.texture = skyPrefilterArray;
@@ -661,9 +718,13 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
                 renderInfo.renderArea = { 0, 0, mipSize, mipSize };
                 renderInfo.colorAttachments = { colorAtt };
 
+                PrefilterPushData push{};
+                push.view = captureViews[face];
+                push.roughness = roughness;
+
                 cmd.BeginRendering(renderInfo);
-                prefilter_shader.setMat4("view", captureViews[face]);
-                cubeModel.Draw(prefilter_shader);
+                cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cubeModel.DrawGeometry();
                 cmd.EndRendering();
             }
         }
@@ -671,23 +732,45 @@ void IBL::BakeSkyAtmosphereTableImpl(SkyAtmosphere& atmosphere, const SunLight& 
 
     device.DestroyTexture(tempSkyCubemap);
 
-    // Ensure SkyAtmosphere refreshes its SkyView LUT for the actual scene SunLight
-    atmosphere.MarkParametersDirty();
+    cmd.Barrier({
+        skyIrradianceArray,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
+    cmd.Barrier({
+        skyPrefilterArray,
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
+
+    atmosphere.MarkSunDirty();
     skyTableDirty = false;
 }
 
 void IBL::Unload() {
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
-        if (envCubemap)         device.DestroyTexture(envCubemap);
-        if (irradianceMap)      device.DestroyTexture(irradianceMap);
-        if (prefilterMap)       device.DestroyTexture(prefilterMap);
-        if (brdfLUTTexture)     device.DestroyTexture(brdfLUTTexture);
-        if (skyIrradianceArray) device.DestroyTexture(skyIrradianceArray);
-        if (skyPrefilterArray)  device.DestroyTexture(skyPrefilterArray);
-        if (ltc1Texture)        device.DestroyTexture(ltc1Texture);
-        if (ltc2Texture)        device.DestroyTexture(ltc2Texture);
-        if (m_quadVbo)          device.DestroyBuffer(m_quadVbo);
+        if (envCubemap)            device.DestroyTexture(envCubemap);
+        if (irradianceMap)         device.DestroyTexture(irradianceMap);
+        if (prefilterMap)          device.DestroyTexture(prefilterMap);
+        if (brdfLUTTexture)        device.DestroyTexture(brdfLUTTexture);
+        if (skyIrradianceArray)    device.DestroyTexture(skyIrradianceArray);
+        if (skyPrefilterArray)     device.DestroyTexture(skyPrefilterArray);
+        if (ltc1Texture)           device.DestroyTexture(ltc1Texture);
+        if (ltc2Texture)           device.DestroyTexture(ltc2Texture);
+        if (m_irradianceShader)    device.DestroyShader(m_irradianceShader);
+        if (m_prefilterShader)     device.DestroyShader(m_prefilterShader);
+        if (m_brdfIntegrateShader) device.DestroyShader(m_brdfIntegrateShader);
+        if (m_convUbo)             device.DestroyBuffer(m_convUbo);
+        if (m_quadVbo)             device.DestroyBuffer(m_quadVbo);
     }
     envCubemap = {};
     irradianceMap = {};
@@ -697,6 +780,10 @@ void IBL::Unload() {
     skyPrefilterArray = {};
     ltc1Texture = {};
     ltc2Texture = {};
+    m_irradianceShader = {};
+    m_prefilterShader = {};
+    m_brdfIntegrateShader = {};
+    m_convUbo = {};
     m_quadVbo = {};
 }
 

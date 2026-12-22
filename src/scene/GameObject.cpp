@@ -1,16 +1,12 @@
 #include "scene/GameObject.h"
+
 #include "renderer/Model.h"
-#include "renderer/Shader.h"
+#include "renderer/SceneUniforms.h"
+#include "rhi/RHICommandList.h"
+#include "rhi/RHIDevice.h"
 
-void GameObject::Draw(Shader& overrideShader) const {
-    if (!visible || !model) return;
-    overrideShader.use();
-    overrideShader.setMat4("model", transform.GetModelMatrix());
-    model->Draw(overrideShader);
-}
-
-GameObject::GameObject(uint32_t id, std::string name, Model* model, Shader* shader)
-    : id(id), name(std::move(name)), shader(shader) {
+GameObject::GameObject(uint32_t id, std::string name, Model* model, rhi::ShaderHandle shader)
+    : id(id), name(std::move(name)), m_shader(shader) {
     SetModel(model);
 }
 
@@ -25,17 +21,30 @@ void GameObject::SetModel(Model* newModel) {
     transform.UpdateCorners();
 }
 
-void GameObject::Draw() const {
-    if (!visible || !shader || !model) return;
+void GameObject::DrawShadow(rhi::RHICommandList& cmd) const {
+    if (!visible || !model) return;
+    model->DrawShadow(cmd, transform.GetModelMatrix());
+}
 
-    shader->use();
-    shader->setMat4("model", transform.GetModelMatrix());
-    shader->setMat3("normalMatrix", transform.GetNormalMatrix());
-    shader->setBool("useCustomMaterial", pbr_custom_component.has_value());
-    if (pbr_custom_component) {
-        shader->setVec3("baseColor", pbr_custom_component->albedo);
-        shader->setFloat("roughness", pbr_custom_component->roughness);
-        shader->setFloat("metallic", pbr_custom_component->metallic);
+void GameObject::DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle customMaterialUbo) const {
+    if (!visible || !m_shader.IsValid() || !model) return;
+
+    cmd.BindShader(m_shader);
+
+    ObjectPushData push{};
+    push.model = transform.GetModelMatrix();
+    push.normalMatrix = glm::mat4(transform.GetNormalMatrix());
+    cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
+
+    if (pbr_custom_component && customMaterialUbo.IsValid()) {
+        MeshMaterialUBO customMat{};
+        customMat.baseColorFactor = pbr_custom_component->albedo;
+        customMat.roughnessFactor = pbr_custom_component->roughness;
+        customMat.metallicFactor = pbr_custom_component->metallic;
+        customMat.useCustomMaterial = 1;
+        rhi::GetDevice().UpdateBuffer(customMaterialUbo, 0, sizeof(customMat), &customMat);
+        model->DrawPBR(cmd, customMaterialUbo);
+    } else {
+        model->DrawPBR(cmd);
     }
-    model->Draw(*shader);
 }

@@ -12,6 +12,7 @@
 #include "core/Log.h"
 #include "GLCommandList.h"
 #include "GLConversions.h"
+#include "../vulkan/VKDevice.h"
 
 namespace rhi::gl {
 
@@ -47,54 +48,15 @@ void SetGLObjectLabel(GLenum identifier, GLuint name, const char* label) {
     }
 }
 
-std::string PreprocessGLSLFile(
-    const std::filesystem::path& filePath,
-    const std::vector<std::string>& defines,
-    std::unordered_set<std::string>& includedFiles,
-    bool isRoot
-) {
-    std::ifstream file(filePath);
+std::string ReadShaderTextFile(const std::filesystem::path& filePath) {
+    std::ifstream file(filePath, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
         LOG_ERROR("RHI Shader reading failed: {}", filePath.string());
         return "";
     }
-
-    std::ostringstream output;
-    std::string line;
-    bool definesInjected = !isRoot || defines.empty();
-
-    while (std::getline(file, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        const std::size_t firstNonSpace = line.find_first_not_of(" \t");
-        if (firstNonSpace != std::string::npos && line.compare(firstNonSpace, 8, "#include") == 0) {
-            const std::size_t firstQuote = line.find('"', firstNonSpace + 8);
-            const std::size_t secondQuote = firstQuote != std::string::npos ? line.find('"', firstQuote + 1) : std::string::npos;
-            if (firstQuote != std::string::npos && secondQuote != std::string::npos && secondQuote > firstQuote + 1) {
-                const std::string includeRel = line.substr(firstQuote + 1, secondQuote - firstQuote - 1);
-                std::filesystem::path resolved = (filePath.parent_path() / includeRel).lexically_normal();
-                if (!std::filesystem::exists(resolved)) {
-                    resolved = (std::filesystem::path("shaders") / includeRel).lexically_normal();
-                }
-                const std::string key = resolved.generic_string();
-                if (includedFiles.insert(key).second) {
-                    output << PreprocessGLSLFile(resolved, defines, includedFiles, false) << '\n';
-                }
-                continue;
-            }
-        }
-
-        output << line << '\n';
-
-        if (!definesInjected && firstNonSpace != std::string::npos && line.compare(firstNonSpace, 8, "#version") == 0) {
-            for (const std::string& symbol : defines) {
-                output << "#define " << symbol << '\n';
-            }
-            definesInjected = true;
-        }
-    }
-
-    return output.str();
+    std::ostringstream ss;
+    ss << file.rdbuf();
+    return ss.str();
 }
 
 GLuint CompileGLSLStage(const std::string& source, const std::string& debugPath, GLenum stage) {
@@ -162,7 +124,8 @@ GLDevice::GLDevice(bool enableValidation) {
     m_caps.maxTextureDimension3D = static_cast<uint32_t>(std::max(maxTex3D, 1));
     m_caps.maxTextureArrayLayers = static_cast<uint32_t>(std::max(maxLayers, 1));
 
-    // Seamless cubemap filtering is always on in Vulkan; enable globally in GL 4.6
+    // Match Vulkan 1.4 NDC depth [0, 1] and seamless cubemap filtering globally in OpenGL 4.6
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
     if (enableValidation && glDebugMessageCallback != nullptr) {
@@ -173,6 +136,11 @@ GLDevice::GLDevice(bool enableValidation) {
 
     glCreateVertexArrays(1, &m_emptyVao);
     SetGLObjectLabel(GL_VERTEX_ARRAY, m_emptyVao, "RHI_GlobalEmptyVAO");
+
+    glCreateBuffers(1, &m_pushConstantUbo);
+    glNamedBufferStorage(m_pushConstantUbo, static_cast<GLsizeiptr>(kMaxPushConstantBytes), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    SetGLObjectLabel(GL_BUFFER, m_pushConstantUbo, "RHI_PushConstantUBO_Slot0");
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, m_pushConstantUbo, 0, static_cast<GLsizeiptr>(kMaxPushConstantBytes));
 
     m_commandList = std::make_unique<GLCommandList>(*this);
 }
@@ -191,6 +159,10 @@ GLDevice::~GLDevice() {
     if (m_emptyVao) {
         glDeleteVertexArrays(1, &m_emptyVao);
         m_emptyVao = 0;
+    }
+    if (m_pushConstantUbo) {
+        glDeleteBuffers(1, &m_pushConstantUbo);
+        m_pushConstantUbo = 0;
     }
 
     for (auto& q : m_queries) {
@@ -561,15 +533,8 @@ void GLDevice::DestroySampler(SamplerHandle handle) {
 }
 
 ShaderHandle GLDevice::CreateShaderProgram(const ShaderProgramDesc& desc) {
-    std::unordered_set<std::string> vsIncludes;
-    const std::filesystem::path vsRoot = std::filesystem::path(desc.vertexShader.filePath).lexically_normal();
-    vsIncludes.insert(vsRoot.generic_string());
-    const std::string vsSource = PreprocessGLSLFile(vsRoot, desc.defines, vsIncludes, true);
-
-    std::unordered_set<std::string> fsIncludes;
-    const std::filesystem::path fsRoot = std::filesystem::path(desc.fragmentShader.filePath).lexically_normal();
-    fsIncludes.insert(fsRoot.generic_string());
-    const std::string fsSource = PreprocessGLSLFile(fsRoot, desc.defines, fsIncludes, true);
+    const std::string vsSource = ReadShaderTextFile(std::filesystem::path(desc.vertexShader.filePath).lexically_normal());
+    const std::string fsSource = ReadShaderTextFile(std::filesystem::path(desc.fragmentShader.filePath).lexically_normal());
 
     const GLuint vsId = CompileGLSLStage(vsSource, desc.vertexShader.filePath, GL_VERTEX_SHADER);
     const GLuint fsId = CompileGLSLStage(fsSource, desc.fragmentShader.filePath, GL_FRAGMENT_SHADER);
@@ -604,8 +569,20 @@ ShaderHandle GLDevice::CreateShaderProgram(const ShaderProgramDesc& desc) {
     rec.generation = std::max(rec.generation + 1, 1u);
     rec.alive = true;
     rec.programId = programId;
-    rec.uniformLocations.clear();
+    rec.reflection = ShaderReflection{};
+    if (!desc.vertexShader.reflectionJsonPath.empty() || !desc.fragmentShader.reflectionJsonPath.empty()) {
+        LoadShaderReflectionFromJsonFiles(
+            desc.vertexShader.reflectionJsonPath,
+            desc.fragmentShader.reflectionJsonPath,
+            rec.reflection
+        );
+    }
     return ShaderHandle{ slot, rec.generation };
+}
+
+const ShaderReflection* GLDevice::GetShaderReflection(ShaderHandle handle) const {
+    const GLShaderRecord* rec = GetShader(handle);
+    return (rec && rec->reflection.valid) ? &rec->reflection : nullptr;
 }
 
 void GLDevice::DestroyShader(ShaderHandle handle) {
@@ -614,7 +591,6 @@ void GLDevice::DestroyShader(ShaderHandle handle) {
     if (!rec.alive || rec.generation != handle.generation) return;
     if (rec.programId) glDeleteProgram(rec.programId);
     rec.programId = 0;
-    rec.uniformLocations.clear();
     rec.alive = false;
     m_freeShaders.push_back(handle.index);
 }
@@ -695,20 +671,6 @@ const GLQueryRecord* GLDevice::GetQuery(QueryHandle handle) const {
     if (!handle.IsValid() || handle.index >= m_queries.size()) return nullptr;
     const GLQueryRecord& rec = m_queries[handle.index];
     return (rec.alive && rec.generation == handle.generation) ? &rec : nullptr;
-}
-
-GLint GLDevice::GetUniformLocation(ShaderHandle handle, const char* name) const {
-    if (!name || *name == '\0') return -1;
-    const GLShaderRecord* rec = GetShader(handle);
-    if (!rec || rec->programId == 0) return -1;
-
-    auto it = rec->uniformLocations.find(name);
-    if (it != rec->uniformLocations.end()) {
-        return it->second;
-    }
-    const GLint loc = glGetUniformLocation(rec->programId, name);
-    rec->uniformLocations.emplace(name, loc);
-    return loc;
 }
 
 GLuint GLDevice::GetOrCreateFBO(const FBOCacheKey& key) {
@@ -873,7 +835,7 @@ namespace {
 std::unique_ptr<RHIDevice> g_device;
 } // namespace
 
-bool InitDevice(BackendType backend, bool enableValidation) {
+bool InitDevice(BackendType backend, bool enableValidation, void* nativeWindowHandle) {
     if (g_device) return true;
     if (backend == BackendType::OpenGL) {
         if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) {
@@ -890,7 +852,16 @@ bool InitDevice(BackendType backend, bool enableValidation) {
         g_device = std::make_unique<gl::GLDevice>(enableValidation);
         return true;
     }
-    LOG_ERROR("Unsupported RHI backend requested in M1 (Vulkan arrives in M4)");
+    if (backend == BackendType::Vulkan) {
+        auto vkDev = std::make_unique<vk::VKDevice>(static_cast<GLFWwindow*>(nativeWindowHandle), enableValidation);
+        if (!vkDev->IsInitialized()) {
+            LOG_ERROR("Failed to initialize RHI Vulkan 1.4 device");
+            return false;
+        }
+        g_device = std::move(vkDev);
+        return true;
+    }
+    LOG_ERROR("Unsupported RHI backend requested");
     return false;
 }
 

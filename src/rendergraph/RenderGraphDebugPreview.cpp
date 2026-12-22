@@ -1,6 +1,7 @@
 #include "rendergraph/RenderGraphDebugPreview.h"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "rendergraph/RenderGraph.h"
 #include "rhi/RHICommandList.h"
@@ -10,6 +11,25 @@
 namespace rg {
 
 namespace {
+
+struct alignas(16) DebugPreviewPushData {
+    int32_t sourceType;
+    int32_t layerOrSlice;
+    int32_t depthOrLayers;
+    int32_t cubeFace;
+    float mipLevel;
+    int32_t channelMode;
+    int32_t channelCount;
+    int32_t isDepth;
+    int32_t remapDepth;
+    float depthPower;
+    int32_t tonemapHDR;
+    float exposure;
+    glm::vec2 viewportSize;
+    int32_t drawBorder;
+    int32_t _pad0 = 0;
+};
+static_assert(sizeof(DebugPreviewPushData) == 64 && sizeof(DebugPreviewPushData) <= 128, "PushConstant size check");
 
 bool IsDepthFormat(rhi::Format fmt) {
     return fmt == rhi::Format::D24_UNORM || fmt == rhi::Format::D32F;
@@ -80,14 +100,9 @@ void RenderGraphDebugPreview::EnsureResourcesInitialized() {
     rhi::RHIDevice& device = rhi::GetDevice();
 
     if (!m_previewShader) {
-        rhi::ShaderProgramDesc desc{};
-        desc.vertexShader.stage = rhi::ShaderStage::Vertex;
-        desc.vertexShader.filePath = "shaders/post_process/full_screen.vert";
-        desc.fragmentShader.stage = rhi::ShaderStage::Fragment;
-        desc.fragmentShader.filePath = "shaders/post_process/rg_debug_preview.frag";
-        desc.linkStages = true;
-        desc.debugName = "RenderGraph_DebugPreview";
-        m_previewShader = device.CreateShaderProgram(desc);
+        m_previewShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("post_process/rg_debug_preview", "RenderGraph_DebugPreview")
+        );
     }
 
     if (!m_rawLinearSampler) {
@@ -216,27 +231,24 @@ void RenderGraphDebugPreview::AddPass(
             cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
             cmd.BindVertexBuffer(0, {});
 
-            cmd.BindShader(m_previewShader);
-            cmd.SetUniformInt("uTex2D", 0);
-            cmd.SetUniformInt("uTex2DArray", 1);
-            cmd.SetUniformInt("uTex3D", 2);
-            cmd.SetUniformInt("uTexCube", 3);
-            cmd.SetUniformInt("uTexCubeArray", 4);
+            DebugPreviewPushData push{};
+            push.sourceType = sourceType;
+            push.layerOrSlice = clampedSlice;
+            push.depthOrLayers = static_cast<int32_t>(totalSlices);
+            push.cubeFace = clampedFace;
+            push.mipLevel = clampedMip;
+            push.channelMode = capturedState.channelMode;
+            push.channelCount = channelCount;
+            push.isDepth = isDepth ? 1 : 0;
+            push.remapDepth = capturedState.remapDepth ? 1 : 0;
+            push.depthPower = capturedState.depthPower;
+            push.tonemapHDR = applyHDRTonemap ? 1 : 0;
+            push.exposure = capturedState.exposure;
+            push.viewportSize = glm::vec2(vpW, vpH);
+            push.drawBorder = capturedState.fullscreen ? 0 : 1;
 
-            cmd.SetUniformInt("uSourceType", sourceType);
-            cmd.SetUniformInt("uLayerOrSlice", clampedSlice);
-            cmd.SetUniformInt("uDepthOrLayers", static_cast<int>(totalSlices));
-            cmd.SetUniformInt("uCubeFace", clampedFace);
-            cmd.SetUniformFloat("uMipLevel", clampedMip);
-            cmd.SetUniformInt("uChannelMode", capturedState.channelMode);
-            cmd.SetUniformInt("uChannelCount", channelCount);
-            cmd.SetUniformBool("uIsDepth", isDepth);
-            cmd.SetUniformBool("uRemapDepth", capturedState.remapDepth);
-            cmd.SetUniformFloat("uDepthPower", capturedState.depthPower);
-            cmd.SetUniformBool("uTonemapHDR", applyHDRTonemap);
-            cmd.SetUniformFloat("uExposure", capturedState.exposure);
-            cmd.SetUniformBool("uDrawBorder", !capturedState.fullscreen);
-            cmd.SetUniformVec2("uViewportSize", glm::vec2(vpW, vpH));
+            cmd.BindShader(m_previewShader);
+            cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
 
             cmd.BindTexture(0, m_dummy2D, m_rawNearestSampler);
             cmd.BindTexture(1, m_dummy2DArray, m_rawNearestSampler);
@@ -248,7 +260,6 @@ void RenderGraphDebugPreview::AddPass(
             cmd.BindTexture(static_cast<uint32_t>(sourceType), texRhi, activeSampler);
             cmd.Draw(3);
 
-            // Unbind raw sampler override so textures retain their default sampler in subsequent frames
             cmd.BindTexture(static_cast<uint32_t>(sourceType), m_dummy2D);
             if (!capturedState.fullscreen) {
                 cmd.SetViewport({ 0.0f, 0.0f, static_cast<float>(swapchainWidth), static_cast<float>(swapchainHeight) });

@@ -1,6 +1,7 @@
 #include "renderer/GTAO.h"
 
 #include <algorithm>
+#include <cstdint>
 
 #include "renderer/ShaderBindings.h"
 #include "rendergraph/RenderGraph.h"
@@ -10,16 +11,27 @@
 
 namespace {
 
-rhi::ShaderHandle CreateGTAOShader(const char* fragPath, const char* debugName) {
-    rhi::ShaderProgramDesc desc{};
-    desc.vertexShader.stage = rhi::ShaderStage::Vertex;
-    desc.vertexShader.filePath = "shaders/post_process/full_screen.vert";
-    desc.fragmentShader.stage = rhi::ShaderStage::Fragment;
-    desc.fragmentShader.filePath = fragPath;
-    desc.linkStages = true;
-    desc.debugName = debugName;
-    return rhi::GetDevice().CreateShaderProgram(desc);
-}
+struct alignas(16) GTAOPassUBO {
+    glm::mat4 invProjection;
+    glm::mat4 projection;
+    glm::vec2 fullResolution;
+    float aoRadius;
+    float aoStrength;
+    glm::vec3 viewSunDir;
+    float contactShadowLength;
+    float contactShadowThickness;
+    int32_t enableGTAO;
+    int32_t enableContactShadows;
+    int32_t frameIndex;
+};
+static_assert(sizeof(GTAOPassUBO) == 176, "GTAOPassUBO must match Slang std140 layout");
+
+struct alignas(16) GTAOBlurPushData {
+    glm::mat4 invProjection;
+    glm::vec2 blurDirection;
+    glm::vec2 _pad{ 0.0f };
+};
+static_assert(sizeof(GTAOBlurPushData) == 80 && sizeof(GTAOBlurPushData) <= 128, "PushConstant size check");
 
 } // namespace
 
@@ -34,11 +46,24 @@ GTAO::~GTAO() {
 }
 
 void GTAO::EnsureShadersInitialized() {
+    rhi::RHIDevice& device = rhi::GetDevice();
     if (!m_gtaoShader) {
-        m_gtaoShader = CreateGTAOShader("shaders/gtao/gtao.frag", "GTAO_HorizonIntegrate");
+        m_gtaoShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("gtao/gtao", "GTAO_HorizonIntegrate")
+        );
     }
     if (!m_blurShader) {
-        m_blurShader = CreateGTAOShader("shaders/gtao/gtao_blur.frag", "GTAO_BilateralBlur");
+        m_blurShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("gtao/gtao_blur", "GTAO_BilateralBlur")
+        );
+    }
+    if (!m_gtaoUbo) {
+        rhi::BufferDesc desc{};
+        desc.size = sizeof(GTAOPassUBO);
+        desc.usage = rhi::BufferUsage::Uniform;
+        desc.memoryUsage = rhi::MemoryUsage::HostVisible;
+        desc.debugName = "GTAO_PassUBO";
+        m_gtaoUbo = device.CreateBuffer(desc);
     }
 }
 
@@ -47,9 +72,11 @@ void GTAO::Unload() {
         rhi::RHIDevice& device = rhi::GetDevice();
         if (m_gtaoShader) device.DestroyShader(m_gtaoShader);
         if (m_blurShader) device.DestroyShader(m_blurShader);
+        if (m_gtaoUbo) device.DestroyBuffer(m_gtaoUbo);
     }
     m_gtaoShader = {};
     m_blurShader = {};
+    m_gtaoUbo = {};
 }
 
 rg::RGTextureHandle GTAO::AddPasses(
@@ -87,14 +114,23 @@ rg::RGTextureHandle GTAO::AddPasses(
     const rg::RGTextureHandle gtaoOut     = graph.CreateTexture("GTAO_RG16F", aoDesc);
 
     const glm::mat4 invProjection = glm::inverse(projection);
-    const bool enableAO = enabled;
-    const float aoRadius = radius;
-    const float aoStrength = strength;
-    const bool enableCS = enableContactShadows;
-    const float csLen = contactShadowLength;
-    const float csThick = contactShadowThickness;
+
+    GTAOPassUBO uboData{};
+    uboData.invProjection = invProjection;
+    uboData.projection = projection;
+    uboData.fullResolution = glm::vec2(static_cast<float>(fullWidth), static_cast<float>(fullHeight));
+    uboData.aoRadius = radius;
+    uboData.aoStrength = strength;
+    uboData.viewSunDir = viewSunDir;
+    uboData.contactShadowLength = contactShadowLength;
+    uboData.contactShadowThickness = contactShadowThickness;
+    uboData.enableGTAO = enabled ? 1 : 0;
+    uboData.enableContactShadows = enableContactShadows ? 1 : 0;
+    uboData.frameIndex = frameIndex;
+
     const rhi::ShaderHandle horizonShader = m_gtaoShader;
     const rhi::ShaderHandle bilateralShader = m_blurShader;
+    const rhi::BufferHandle gtaoUbo = m_gtaoUbo;
 
     // 1) Half-res GTAO horizon integration + screen-space contact shadow
     graph.AddPass(
@@ -113,26 +149,19 @@ rg::RGTextureHandle GTAO::AddPasses(
             cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
             cmd.BindVertexBuffer(0, {});
 
+            rhi::GetDevice().UpdateBuffer(gtaoUbo, 0, sizeof(GTAOPassUBO), &uboData);
             cmd.BindShader(horizonShader);
-            cmd.SetUniformInt("sceneDepthTex", static_cast<int>(ShaderBindings::GTAOPass::kHorizonSceneDepth));
-            cmd.SetUniformMat4("invProjection", invProjection);
-            cmd.SetUniformMat4("projection", projection);
-            cmd.SetUniformVec2("fullResolution", glm::vec2(static_cast<float>(fullWidth), static_cast<float>(fullHeight)));
-            cmd.SetUniformBool("enableGTAO", enableAO);
-            cmd.SetUniformFloat("aoRadius", aoRadius);
-            cmd.SetUniformFloat("aoStrength", aoStrength);
-            cmd.SetUniformBool("enableContactShadows", enableCS);
-            cmd.SetUniformVec3("viewSunDir", viewSunDir);
-            cmd.SetUniformFloat("contactShadowLength", csLen);
-            cmd.SetUniformFloat("contactShadowThickness", csThick);
-            cmd.SetUniformInt("frameIndex", frameIndex);
-
+            cmd.BindUniformBuffer(1, gtaoUbo, 0, sizeof(GTAOPassUBO));
             cmd.BindTexture(ShaderBindings::GTAOPass::kHorizonSceneDepth, ctx.GetTexture(sceneDepth));
             cmd.Draw(3);
         }
     );
 
     // 2) Horizontal depth-aware bilateral blur
+    GTAOBlurPushData blurHPush{};
+    blurHPush.invProjection = invProjection;
+    blurHPush.blurDirection = glm::vec2(1.0f / static_cast<float>(halfW), 0.0f);
+
     graph.AddPass(
         "GTAO/BlurH",
         [&](rg::RenderGraphBuilder& builder) {
@@ -149,11 +178,7 @@ rg::RGTextureHandle GTAO::AddPasses(
             cmd.BindVertexBuffer(0, {});
 
             cmd.BindShader(bilateralShader);
-            cmd.SetUniformInt("aoInputTex", static_cast<int>(ShaderBindings::GTAOPass::kBlurAOInput));
-            cmd.SetUniformInt("sceneDepthTex", static_cast<int>(ShaderBindings::GTAOPass::kBlurSceneDepth));
-            cmd.SetUniformMat4("invProjection", invProjection);
-            cmd.SetUniformVec2("blurDirection", glm::vec2(1.0f / static_cast<float>(halfW), 0.0f));
-
+            cmd.PushConstants(rhi::ShaderStage::Fragment, &blurHPush, sizeof(blurHPush));
             cmd.BindTexture(ShaderBindings::GTAOPass::kBlurAOInput, ctx.GetTexture(gtaoRaw));
             cmd.BindTexture(ShaderBindings::GTAOPass::kBlurSceneDepth, ctx.GetTexture(sceneDepth));
             cmd.Draw(3);
@@ -161,6 +186,10 @@ rg::RGTextureHandle GTAO::AddPasses(
     );
 
     // 3) Vertical depth-aware bilateral blur
+    GTAOBlurPushData blurVPush{};
+    blurVPush.invProjection = invProjection;
+    blurVPush.blurDirection = glm::vec2(0.0f, 1.0f / static_cast<float>(halfH));
+
     graph.AddPass(
         "GTAO/BlurV",
         [&](rg::RenderGraphBuilder& builder) {
@@ -177,11 +206,7 @@ rg::RGTextureHandle GTAO::AddPasses(
             cmd.BindVertexBuffer(0, {});
 
             cmd.BindShader(bilateralShader);
-            cmd.SetUniformInt("aoInputTex", static_cast<int>(ShaderBindings::GTAOPass::kBlurAOInput));
-            cmd.SetUniformInt("sceneDepthTex", static_cast<int>(ShaderBindings::GTAOPass::kBlurSceneDepth));
-            cmd.SetUniformMat4("invProjection", invProjection);
-            cmd.SetUniformVec2("blurDirection", glm::vec2(0.0f, 1.0f / static_cast<float>(halfH)));
-
+            cmd.PushConstants(rhi::ShaderStage::Fragment, &blurVPush, sizeof(blurVPush));
             cmd.BindTexture(ShaderBindings::GTAOPass::kBlurAOInput, ctx.GetTexture(gtaoBlurTmp));
             cmd.BindTexture(ShaderBindings::GTAOPass::kBlurSceneDepth, ctx.GetTexture(sceneDepth));
             cmd.Draw(3);

@@ -7,6 +7,7 @@
 #include "rhi/RHICommandList.h"
 #include "rhi/RHIResources.h"
 #include "rhi/RHITypes.h"
+#include "rhi/ShaderReflection.h"
 
 namespace rhi {
 
@@ -23,6 +24,8 @@ public:
     virtual void BeginFrame() = 0;
     virtual void EndFrame() = 0;
     virtual uint32_t GetCurrentFrameIndex() const = 0;
+    virtual void OnResize(uint32_t /*width*/, uint32_t /*height*/) {}
+    virtual void WaitIdle() {}
 
     virtual RHICommandList& GetImmediateCommandList() = 0;
     virtual void Submit(RHICommandList& cmd) = 0;
@@ -73,6 +76,7 @@ public:
     // Shaders (VK_EXT_shader_object / GL Program)
     virtual ShaderHandle CreateShaderProgram(const ShaderProgramDesc& desc) = 0;
     virtual void DestroyShader(ShaderHandle handle) = 0;
+    virtual const ShaderReflection* GetShaderReflection(ShaderHandle handle) const = 0;
 
     // Timestamp Queries (returns GPU timestamp in nanoseconds when available)
     virtual QueryHandle CreateTimestampQuery() = 0;
@@ -81,7 +85,7 @@ public:
 };
 
 // Global device lifecycle for the engine instance
-bool InitDevice(BackendType backend, bool enableValidation = true);
+bool InitDevice(BackendType backend, bool enableValidation = true, void* nativeWindowHandle = nullptr);
 void ShutdownDevice();
 bool HasDevice() noexcept;
 RHIDevice& GetDevice();

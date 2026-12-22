@@ -43,16 +43,6 @@ public:
     virtual void BindUniformBuffer(uint32_t slot, BufferHandle buffer, std::size_t offset = 0, std::size_t size = 0) = 0;
     virtual void PushConstants(ShaderStage stages, const void* data, std::size_t size, std::size_t offset = 0) = 0;
 
-    // Transitional M1-M2 GLSL uniform setters (cached locations; replaced by ConstantBuffer + PushConstants in M3 Slang)
-    virtual void SetUniformBool(const char* name, bool value) = 0;
-    virtual void SetUniformInt(const char* name, int value) = 0;
-    virtual void SetUniformFloat(const char* name, float value) = 0;
-    virtual void SetUniformVec2(const char* name, const glm::vec2& value) = 0;
-    virtual void SetUniformVec3(const char* name, const glm::vec3& value) = 0;
-    virtual void SetUniformVec4(const char* name, const glm::vec4& value) = 0;
-    virtual void SetUniformMat3(const char* name, const glm::mat3& value) = 0;
-    virtual void SetUniformMat4(const char* name, const glm::mat4& value) = 0;
-
     // Drawing & Mipmap Commands
     virtual void Draw(uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t firstVertex = 0, uint32_t firstInstance = 0) = 0;
     virtual void DrawIndexed(uint32_t indexCount, uint32_t instanceCount = 1, uint32_t firstIndex = 0, int32_t vertexOffset = 0, uint32_t firstInstance = 0) = 0;

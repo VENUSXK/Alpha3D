@@ -46,7 +46,7 @@ struct GLShaderRecord {
     uint32_t generation = 0;
     bool alive = false;
     GLuint programId = 0;
-    mutable std::unordered_map<std::string, GLint> uniformLocations;
+    ShaderReflection reflection{};
 };
 
 struct GLQueryRecord {
@@ -164,6 +164,7 @@ public:
 
     ShaderHandle CreateShaderProgram(const ShaderProgramDesc& desc) override;
     void DestroyShader(ShaderHandle handle) override;
+    const ShaderReflection* GetShaderReflection(ShaderHandle handle) const override;
 
     QueryHandle CreateTimestampQuery() override;
     void DestroyTimestampQuery(QueryHandle handle) override;
@@ -176,9 +177,10 @@ public:
     const GLSamplerRecord* GetSampler(SamplerHandle handle) const;
     const GLShaderRecord* GetShader(ShaderHandle handle) const;
     const GLQueryRecord* GetQuery(QueryHandle handle) const;
-    GLint GetUniformLocation(ShaderHandle handle, const char* name) const;
 
+    static constexpr std::size_t kMaxPushConstantBytes = 256;
     GLuint GetEmptyVAO() const { return m_emptyVao; }
+    GLuint GetPushConstantUBO() const { return m_pushConstantUbo; }
     GLuint GetOrCreateFBO(const FBOCacheKey& key);
     GLuint GetOrCreateVAO(
         const VertexInputDesc& layout,
@@ -195,6 +197,7 @@ private:
     RHICapabilities m_caps{};
     uint32_t m_frameIndex = 0;
     GLuint m_emptyVao = 0;
+    GLuint m_pushConstantUbo = 0;
 
     std::vector<GLBufferRecord> m_buffers;
     std::vector<uint32_t> m_freeBuffers;

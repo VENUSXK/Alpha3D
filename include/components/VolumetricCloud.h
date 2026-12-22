@@ -1,15 +1,20 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 #include <glm/glm.hpp>
 
 #include "renderer/Model.h"
-#include "renderer/Shader.h"
+#include "renderer/SceneUniforms.h"
 #include "rendergraph/RenderGraphTypes.h"
 #include "rhi/RHITypes.h"
 
 namespace rg {
 class RenderGraph;
+}
+
+namespace rhi {
+class RHICommandList;
 }
 
 class Camera;
@@ -88,6 +93,8 @@ struct VolumetricCloudParameters {
 
 class VolumetricCloud {
 public:
+    ~VolumetricCloud();
+
     void Load(Window& window, Scene& scene);
     void Unload();
     void RenderEditor(Editor& editor);
@@ -135,29 +142,32 @@ public:
 
     const glm::mat4* GetCloudShadowViewProjections() const { return cloudShadowViewProjections; }
     float GetCloudShadowDepthRange() const { return cloudShadowDepthRange; }
-    void BindAnalyticShadowUniforms(Shader& shader, const SunLight& sunLight) const;
+
+    void FillAnalyticShadowParams(const SunLight& sunLight, AnalyticCloudShadowParamsGPU& outParams) const;
+    void BindAnalyticShadowTextures(rhi::RHICommandList& cmd) const;
 
     void updateVolumeTransform(const glm::vec3& scale, const glm::vec3& translation);
 
     VolumetricCloudParameters parameters;
 
 private:
-    Shader shader_volumetric_cloud = Shader(
-        "shaders/volumetric_cloud/cube.vert",
-        "shaders/volumetric_cloud/volumetric_cloud.frag"
-    );
-    Shader shader_cloud_shadow = Shader(
-        "shaders/post_process/full_screen.vert",
-        "shaders/volumetric_cloud/cloud_shadow.frag"
-    );
-    Shader shader_cloud_god_rays = Shader(
-        "shaders/post_process/full_screen.vert",
-        "shaders/volumetric_cloud/cloud_god_rays.frag"
-    );
-    Shader shader_cloud_god_rays_composite = Shader(
-        "shaders/post_process/full_screen.vert",
-        "shaders/volumetric_cloud/cloud_god_rays_composite.frag"
-    );
+    void EnsureShadersAndBuffers();
+
+    rhi::ShaderHandle m_cloudShader{};
+    rhi::ShaderHandle m_cloudShadowShader{};
+    rhi::ShaderHandle m_godRaysShader{};
+    rhi::ShaderHandle m_godRaysCompositeShader{};
+
+    rhi::BufferHandle m_cloudUbo{};
+    rhi::BufferHandle m_cloudShadowUbo{};
+    rhi::BufferHandle m_godRaysUbo{};
+
+    rhi::TextureHandle m_dummyDepth2D{};
+    rhi::TextureHandle m_dummyTerrainShadow2D{};
+    rhi::TextureHandle m_dummyCloudShadowArray{};
+    rhi::TextureHandle m_dummySpotShadowArray{};
+    rhi::TextureHandle m_dummySkyCubeArray{};
+
     Model cubeModel = Model::Cube();
     GameObject* cloudVolume = nullptr;
     bool loaded = false;

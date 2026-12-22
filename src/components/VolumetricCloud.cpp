@@ -1,6 +1,7 @@
 #include "components/VolumetricCloud.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <glm/gtc/matrix_transform.hpp>
 
 #include "components/PointLight.h"
@@ -20,6 +21,265 @@
 #include "scene/GameObject.h"
 #include "scene/Scene.h"
 
+namespace {
+
+struct alignas(16) CloudShadowCSMParamsGPU {
+    glm::mat4 viewProjections[2]{ glm::mat4(1.0f), glm::mat4(1.0f) };
+    float depthRange = 1.0f;
+    float strength = 0.0f;
+    int32_t enabled = 0;
+    int32_t _pad = 0;
+};
+static_assert(sizeof(CloudShadowCSMParamsGPU) == 144, "CloudShadowCSMParamsGPU std140 check");
+
+struct alignas(16) CloudShadowPassUBO {
+    glm::mat4 model{ 1.0f };
+    glm::mat4 inverseModel{ 1.0f };
+    glm::vec4 stratusProfile{ 0.0f };
+    glm::vec4 stratocumulusProfile{ 0.0f };
+    glm::vec4 cumulusProfile{ 0.0f };
+    glm::vec3 windDirection{ 0.0f, 0.0f, 1.0f };
+    float densityScale = 0.45f;
+    float extinction = 0.1f;
+    float cloudOpacity = 1.0f;
+    float cloudTopOffset = 0.0f;
+    float anvilBias = 0.0f;
+    float cloudCoverageBlend = 0.5f;
+    float coverageBlendAmplitude = 0.2f;
+    float coverageBlendSpeed = 1.0f;
+    float lowFreqNoiseScale = 2000.0f;
+    float cloudMapScale = 10000.0f;
+    float windSpeed = 40.0f;
+    float noiseSpeed = 20.0f;
+    float time = 0.0f;
+    int32_t animateCoverageBlend = 0;
+    int32_t useLowFreqNoise = 1;
+    int32_t useHeightProfile = 1;
+    int32_t useBaseReduction = 1;
+};
+static_assert(sizeof(CloudShadowPassUBO) == 256, "CloudShadowPassUBO std140 check");
+
+struct alignas(16) CloudShadowPushData {
+    glm::mat4 invCloudShadowViewProjection{ 1.0f };
+};
+static_assert(sizeof(CloudShadowPushData) == 64 && sizeof(CloudShadowPushData) <= 128, "CloudShadowPushData check");
+
+struct alignas(16) GodRaysSpotGPU {
+    glm::mat4 shadowViewProjection{ 1.0f };
+    glm::vec4 positionAndRange{ 0.0f };
+    glm::vec4 rightAndIntensity{ 0.0f };
+    glm::vec4 upAndBeamStrength{ 0.0f };
+    glm::vec4 directionAndPad{ 0.0f };
+    glm::vec4 barnTanAndPad{ 0.0f };
+    glm::vec4 sizeAndPad{ 0.0f };
+    glm::vec4 colorAndPad{ 0.0f };
+};
+static_assert(sizeof(GodRaysSpotGPU) == 176, "GodRaysSpotGPU std140 check");
+
+struct alignas(16) GodRaysPassUBO {
+    glm::mat4 invProjection{ 1.0f };
+    glm::mat4 invView{ 1.0f };
+    glm::mat4 terrainShadowViewProjection{ 1.0f };
+    CloudShadowCSMParamsGPU cloudShadow{};
+    GodRaysSpotGPU spots[3]{};
+    glm::vec3 cameraPos{ 0.0f };
+    float lightIntensity = 1.0f;
+    glm::vec3 lightDirection{ 0.0f, 1.0f, 0.0f };
+    float godRayDensity = 0.0f;
+    glm::vec3 lightColor{ 1.0f };
+    float godRayAnisotropy = 0.89f;
+    float godRayMaxDistance = 15000.0f;
+    float godRayHeightFalloff = 1200.0f;
+    float cloudBottomY = 1600.0f;
+    int32_t frameIndex = 0;
+    int32_t enableSunGodRays = 0;
+    int32_t hasSceneDepth = 0;
+    int32_t useTerrainVolumeShadow = 0;
+    int32_t spotLightCount = 0;
+    int32_t useSpotShadows = 0;
+    int32_t _pad0 = 0;
+    int32_t _pad1 = 0;
+    int32_t _pad2 = 0;
+};
+static_assert(sizeof(GodRaysPassUBO) == 960, "GodRaysPassUBO std140 check");
+
+struct alignas(16) VolumetricCloudUBO {
+    glm::mat4 model{ 1.0f };
+    glm::mat4 inverseModel{ 1.0f };
+    glm::mat4 view{ 1.0f };
+    glm::mat4 projection{ 1.0f };
+    glm::mat4 invProjection{ 1.0f };
+    glm::mat4 invView{ 1.0f };
+    glm::vec4 viewportRect{ 0.0f };
+    glm::vec4 stratusProfile{ 0.0f };
+    glm::vec4 stratocumulusProfile{ 0.0f };
+    glm::vec4 cumulusProfile{ 0.0f };
+    glm::vec3 cameraPos{ 0.0f };
+    float exposure = 1.0f;
+    glm::vec3 lightDirection{ 0.0f, 1.0f, 0.0f };
+    float gamma = 2.2f;
+    glm::vec3 lightColor{ 1.0f };
+    float lightIntensity = 1.0f;
+    glm::vec3 windDirection{ 0.0f, 0.0f, 1.0f };
+    float groundIntersectionAngle = 0.0f;
+    glm::vec3 skyIblScale{ 0.0f };
+    float densityScale = 0.45f;
+    float extinction = 0.1f;
+    float cloudOpacity = 1.0f;
+    float cloudTopOffset = 0.0f;
+    float anvilBias = 0.0f;
+    float cloudCoverageBlend = 0.5f;
+    float coverageBlendAmplitude = 0.2f;
+    float coverageBlendSpeed = 1.0f;
+    float lowFreqNoiseScale = 2000.0f;
+    float highFreqNoiseScale = 2000.0f;
+    float erosionStrength = 0.2f;
+    float cloudMapScale = 10000.0f;
+    float windSpeed = 40.0f;
+    float noiseSpeed = 20.0f;
+    float time = 0.0f;
+    float rayJitterStrength = 1.0f;
+    float transmittanceCutoff = 0.01f;
+    float phaseG = 0.7f;
+    float silverIntensity = 2.0f;
+    float silverSpread = 0.7f;
+    float multiScatterAttenuation = 0.5f;
+    float multiScatterExtinction = 0.5f;
+    float multiScatterEccentricity = 0.5f;
+    float heightExponentTop = 1.5f;
+    float lightingDensityLodScale = 1.0f;
+    float aerialPerspectiveMaxDistance = 40000.0f;
+    float aerialPerspectiveDistanceScale = 6.0f;
+    float skyIblSlice0 = 0.0f;
+    float skyIblSlice1 = 0.0f;
+    float skyIblBlend = 0.0f;
+    int32_t primarySteps = 48;
+    int32_t lightSteps = 6;
+    int32_t frameIndex = 0;
+    int32_t multiScatterOctaves = 3;
+    int32_t aerialPerspectiveSliceCount = 32;
+    int32_t outputLinear = 1;
+    int32_t animateCoverageBlend = 0;
+    int32_t useLowFreqNoise = 1;
+    int32_t useHighFreqNoise = 1;
+    int32_t useHeightProfile = 1;
+    int32_t useBaseReduction = 1;
+    int32_t useVerticalProbability = 0;
+    int32_t useAerialPerspective = 0;
+    int32_t useSkyIBL = 0;
+    int32_t _pad0 = 0;
+};
+static_assert(sizeof(VolumetricCloudUBO) == 704, "VolumetricCloudUBO std140 check");
+
+} // namespace
+
+VolumetricCloud::~VolumetricCloud() {
+    Unload();
+}
+
+void VolumetricCloud::EnsureShadersAndBuffers() {
+    if (!rhi::HasDevice()) return;
+    rhi::RHIDevice& device = rhi::GetDevice();
+
+    if (!m_cloudShader) {
+        m_cloudShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/volumetric_cloud", "VolumetricCloud_Main")
+        );
+    }
+    if (!m_cloudShadowShader) {
+        m_cloudShadowShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/cloud_shadow", "VolumetricCloud_ShadowCSM")
+        );
+    }
+    if (!m_godRaysShader) {
+        m_godRaysShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/cloud_god_rays", "VolumetricCloud_GodRays")
+        );
+    }
+    if (!m_godRaysCompositeShader) {
+        m_godRaysCompositeShader = device.CreateShaderProgram(
+            rhi::ShaderProgramDesc::FromSlang("volumetric_cloud/cloud_god_rays_composite", "VolumetricCloud_GodRaysComposite")
+        );
+    }
+
+    auto ensureUbo = [&](rhi::BufferHandle& handle, std::size_t bytes, const char* name) {
+        if (!handle) {
+            rhi::BufferDesc desc{};
+            desc.size = bytes;
+            desc.usage = rhi::BufferUsage::Uniform;
+            desc.memoryUsage = rhi::MemoryUsage::HostVisible;
+            desc.debugName = name;
+            handle = device.CreateBuffer(desc);
+        }
+    };
+    ensureUbo(m_cloudUbo, sizeof(VolumetricCloudUBO), "VolumetricCloud_MainUBO");
+    ensureUbo(m_cloudShadowUbo, sizeof(CloudShadowPassUBO), "VolumetricCloud_ShadowUBO");
+    ensureUbo(m_godRaysUbo, sizeof(GodRaysPassUBO), "VolumetricCloud_GodRaysUBO");
+
+    if (!m_dummyDepth2D) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::D24_UNORM;
+        desc.width = 1;
+        desc.height = 1;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::DepthStencilAttachment;
+        desc.debugName = "VolumetricCloud_DummyDepth2D";
+        m_dummyDepth2D = device.CreateTexture(desc);
+    }
+    if (!m_dummyTerrainShadow2D) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2D;
+        desc.format = rhi::Format::D32F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::DepthStencilAttachment;
+        desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.magFilter = rhi::FilterMode::Linear;
+        desc.defaultSampler.compareEnable = true;
+        desc.defaultSampler.compareOp = rhi::CompareOp::LessEqual;
+        desc.debugName = "VolumetricCloud_DummyTerrainShadow2D";
+        m_dummyTerrainShadow2D = device.CreateTexture(desc);
+    }
+    if (!m_dummyCloudShadowArray) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2DArray;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depthOrLayers = 2;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled;
+        desc.debugName = "VolumetricCloud_DummyCloudCSM";
+        m_dummyCloudShadowArray = device.CreateTexture(desc);
+    }
+    if (!m_dummySpotShadowArray) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::Tex2DArray;
+        desc.format = rhi::Format::D32F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depthOrLayers = 3;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::DepthStencilAttachment;
+        desc.debugName = "VolumetricCloud_DummySpotShadow";
+        m_dummySpotShadowArray = device.CreateTexture(desc);
+    }
+    if (!m_dummySkyCubeArray) {
+        rhi::TextureDesc desc{};
+        desc.type = rhi::TextureType::TexCubeArray;
+        desc.format = rhi::Format::RGB16F;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depthOrLayers = 6;
+        desc.mipLevels = 1;
+        desc.usage = rhi::TextureUsage::Sampled;
+        desc.debugName = "VolumetricCloud_DummySkyCubeArray";
+        m_dummySkyCubeArray = device.CreateTexture(desc);
+    }
+}
+
 void VolumetricCloud::updateVolumeTransform(const glm::vec3& scale,
                                             const glm::vec3& translation) {
     cloudVolume->GetTransform().SetScale(scale);
@@ -27,7 +287,9 @@ void VolumetricCloud::updateVolumeTransform(const glm::vec3& scale,
 }
 
 void VolumetricCloud::Load(Window&, Scene& scene) {
-    cloudVolume = &scene.AddGameObject("cloudVolume", &cubeModel, &shader_volumetric_cloud);
+    EnsureShadersAndBuffers();
+
+    cloudVolume = &scene.AddGameObject("cloudVolume", &cubeModel);
     scene.SetSelected(cloudVolume->GetID());
 
     cloudVolume->Translate(parameters.cloudMapVolumeTranslation);
@@ -85,6 +347,7 @@ rg::RGTextureHandle VolumetricCloud::AddShadowMapPasses(
 ) {
     outCloudShadowActive = false;
     if (!loaded || !cloudVolume) return {};
+    EnsureShadersAndBuffers();
 
     const glm::vec3 activeDir = sunLight.GetActiveDirection();
     const glm::vec3 sunDir = glm::length(activeDir) > 0.0001f
@@ -135,7 +398,7 @@ rg::RGTextureHandle VolumetricCloud::AddShadowMapPasses(
                 if (m_rgHeightLUT.IsValid()) builder.Read(m_rgHeightLUT);
                 builder.SetColorTarget(cloudShadowCSM, rhi::LoadOp::DontCare, {}, 0, cascade, true);
             },
-            [this, invCascadeVP](const rg::RenderGraphContext& ctx) {
+            [this, cascade, invCascadeVP](const rg::RenderGraphContext& ctx) {
                 rhi::RHICommandList& cmd = ctx.GetCommandList();
                 cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
                 cmd.SetBlendState({ false });
@@ -145,44 +408,44 @@ rg::RGTextureHandle VolumetricCloud::AddShadowMapPasses(
                 cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
                 cmd.BindVertexBuffer(0, {});
 
-                shader_cloud_shadow.use();
-                const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
-                shader_cloud_shadow.setMat4("model", model);
-                shader_cloud_shadow.setMat4("inverseModel", glm::inverse(model));
+                if (cascade == 0) {
+                    const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
+                    CloudShadowPassUBO ubo{};
+                    ubo.model = model;
+                    ubo.inverseModel = glm::inverse(model);
+                    ubo.stratusProfile = parameters.stratusProfile;
+                    ubo.stratocumulusProfile = parameters.stratocumulusProfile;
+                    ubo.cumulusProfile = parameters.cumulusProfile;
+                    ubo.windDirection = parameters.windDirection;
+                    ubo.densityScale = parameters.densityScale;
+                    ubo.extinction = parameters.extinction;
+                    ubo.cloudOpacity = parameters.cloudOpacity;
+                    ubo.cloudTopOffset = parameters.cloudTopOffset;
+                    ubo.anvilBias = parameters.anvilBias;
+                    ubo.cloudCoverageBlend = parameters.cloudCoverageBlend;
+                    ubo.coverageBlendAmplitude = parameters.coverageBlendAmplitude;
+                    ubo.coverageBlendSpeed = parameters.coverageBlendSpeed;
+                    ubo.lowFreqNoiseScale = parameters.lowFreqNoiseScale;
+                    ubo.cloudMapScale = parameters.cloudMapScale;
+                    ubo.windSpeed = parameters.windSpeed;
+                    ubo.noiseSpeed = parameters.noiseSpeed;
+                    ubo.time = Time::Now();
+                    ubo.animateCoverageBlend = parameters.animateCoverageBlend ? 1 : 0;
+                    ubo.useLowFreqNoise = parameters.useLowFreqNoise ? 1 : 0;
+                    ubo.useHeightProfile = parameters.useHeightProfile ? 1 : 0;
+                    ubo.useBaseReduction = parameters.useBaseReduction ? 1 : 0;
+                    rhi::GetDevice().UpdateBuffer(m_cloudShadowUbo, 0, sizeof(ubo), &ubo);
+                }
 
-                shader_cloud_shadow.setFloat("densityScale", parameters.densityScale);
-                shader_cloud_shadow.setFloat("extinction", parameters.extinction);
-                shader_cloud_shadow.setFloat("cloudOpacity", parameters.cloudOpacity);
-                shader_cloud_shadow.setFloat("cloudTopOffset", parameters.cloudTopOffset);
-                shader_cloud_shadow.setFloat("anvilBias", parameters.anvilBias);
-                shader_cloud_shadow.setFloat("cloudCoverageBlend", parameters.cloudCoverageBlend);
-                shader_cloud_shadow.setBool("animateCoverageBlend", parameters.animateCoverageBlend);
-                shader_cloud_shadow.setFloat("coverageBlendAmplitude", parameters.coverageBlendAmplitude);
-                shader_cloud_shadow.setFloat("coverageBlendSpeed", parameters.coverageBlendSpeed);
-
-                shader_cloud_shadow.setBool("useLowFreqNoise", parameters.useLowFreqNoise);
-                shader_cloud_shadow.setBool("useHeightProfile", parameters.useHeightProfile);
-                shader_cloud_shadow.setBool("useBaseReduction", parameters.useBaseReduction);
-                shader_cloud_shadow.setVec4("stratusProfile", parameters.stratusProfile);
-                shader_cloud_shadow.setVec4("stratocumulusProfile", parameters.stratocumulusProfile);
-                shader_cloud_shadow.setVec4("cumulusProfile", parameters.cumulusProfile);
-                shader_cloud_shadow.setFloat("lowFreqNoiseScale", parameters.lowFreqNoiseScale);
-                shader_cloud_shadow.setFloat("cloudMapScale", parameters.cloudMapScale);
-
-                shader_cloud_shadow.setVec3("windDirection", parameters.windDirection);
-                shader_cloud_shadow.setFloat("windSpeed", parameters.windSpeed);
-                shader_cloud_shadow.setFloat("noiseSpeed", parameters.noiseSpeed);
-                shader_cloud_shadow.setFloat("time", Time::Now());
-
-                shader_cloud_shadow.setInt("lowFreqNoiseTex", static_cast<int>(ShaderBindings::CloudPass::kLowFreqNoise3D));
-                shader_cloud_shadow.setInt("cloudMapTex", static_cast<int>(ShaderBindings::CloudPass::kWeatherMap2D));
-                shader_cloud_shadow.setInt("heightTex", static_cast<int>(ShaderBindings::CloudPass::kHeightLUT2D));
+                const CloudShadowPushData push{ invCascadeVP };
+                cmd.BindShader(m_cloudShadowShader);
+                cmd.BindUniformBuffer(1, m_cloudShadowUbo, 0, sizeof(CloudShadowPassUBO));
+                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
 
                 cmd.BindTexture(ShaderBindings::CloudPass::kLowFreqNoise3D, m_lowFreqNoiseTex);
                 cmd.BindTexture(ShaderBindings::CloudPass::kWeatherMap2D, m_cloudMapTex);
                 cmd.BindTexture(ShaderBindings::CloudPass::kHeightLUT2D, m_heightTex);
 
-                shader_cloud_shadow.setMat4("invCloudShadowViewProjection", invCascadeVP);
                 cmd.Draw(3);
             }
         );
@@ -208,6 +471,7 @@ void VolumetricCloud::AddGodRayPasses(
     uint32_t fullHeight
 ) {
     if (!loaded || !sceneColorHdr.IsValid() || fullWidth == 0 || fullHeight == 0) return;
+    EnsureShadersAndBuffers();
 
     const glm::vec3 activeDir = sunLight.GetActiveDirection();
     const glm::vec3 sunDir = glm::length(activeDir) > 0.0001f
@@ -281,66 +545,57 @@ void VolumetricCloud::AddGodRayPasses(
             const rhi::TextureHandle terrainRhi = (enableSunRays && terrainShadow.IsValid()) ? ctx.GetTexture(terrainShadow) : rhi::TextureHandle{};
             const rhi::TextureHandle spotRhi = useSpotShadowTex ? ctx.GetTexture(spotShadow) : rhi::TextureHandle{};
 
-            shader_cloud_god_rays.use();
-            shader_cloud_god_rays.setMat4("invProjection", invProj);
-            shader_cloud_god_rays.setMat4("invView", invView);
-            shader_cloud_god_rays.setVec3("cameraPos", camPos);
-
-            shader_cloud_god_rays.setBool("enableSunGodRays", enableSunRays);
-            shader_cloud_god_rays.setVec3("lightDirection", sunDir);
-            shader_cloud_god_rays.setVec3("lightColor", sunLightPtr->GetActiveColor());
-            shader_cloud_god_rays.setFloat("lightIntensity", sunLightPtr->GetActiveIntensity());
-
-            shader_cloud_god_rays.setBool("hasSceneDepth", depthRhi.IsValid());
-            shader_cloud_god_rays.setInt("sceneDepthTex", static_cast<int>(ShaderBindings::GodRaysPass::kSceneDepth));
-            cmd.BindTexture(ShaderBindings::GodRaysPass::kSceneDepth, depthRhi);
-
-            shader_cloud_god_rays.setBool("useCloudShadow", enableSunRays);
-            shader_cloud_god_rays.setInt("cloudShadowMap", static_cast<int>(ShaderBindings::GodRaysPass::kCloudShadowCSM));
-            shader_cloud_god_rays.setMat4("cloudShadowViewProjections[0]", cloudShadowViewProjections[0]);
-            shader_cloud_god_rays.setMat4("cloudShadowViewProjections[1]", cloudShadowViewProjections[1]);
-            shader_cloud_god_rays.setFloat("cloudShadowDepthRange", cloudShadowDepthRange);
-            shader_cloud_god_rays.setFloat("cloudShadowStrength", parameters.cloudShadowStrength);
-            cmd.BindTexture(ShaderBindings::GodRaysPass::kCloudShadowCSM, cloudRhi);
-
-            shader_cloud_god_rays.setBool("useTerrainVolumeShadow", enableSunRays && terrainRhi.IsValid());
-            shader_cloud_god_rays.setInt("terrainShadowMap", static_cast<int>(ShaderBindings::GodRaysPass::kTerrainShadow));
-            shader_cloud_god_rays.setMat4("terrainShadowViewProjection", terrainShadowViewProjection);
-            cmd.BindTexture(ShaderBindings::GodRaysPass::kTerrainShadow, terrainRhi);
+            GodRaysPassUBO ubo{};
+            ubo.invProjection = invProj;
+            ubo.invView = invView;
+            ubo.terrainShadowViewProjection = terrainShadowViewProjection;
+            ubo.cloudShadow.viewProjections[0] = cloudShadowViewProjections[0];
+            ubo.cloudShadow.viewProjections[1] = cloudShadowViewProjections[1];
+            ubo.cloudShadow.depthRange = cloudShadowDepthRange;
+            ubo.cloudShadow.strength = parameters.cloudShadowStrength;
+            ubo.cloudShadow.enabled = enableSunRays ? 1 : 0;
 
             int spotIdx = 0;
             for (const PointLight& pl : capturedSpots) {
                 if (!pl.enabled || pl.intensity <= 0.0f || spotIdx >= 3) continue;
-                const std::string s = std::to_string(spotIdx);
                 const float tanX = glm::tan(glm::radians(glm::clamp(pl.barnAngleX, 1.0f, 85.0f)));
                 const float tanY = glm::tan(glm::radians(glm::clamp(pl.barnAngleY, 1.0f, 85.0f)));
-                shader_cloud_god_rays.setVec3("spotLightPositions[" + s + "]", pl.position);
-                shader_cloud_god_rays.setVec3("spotLightRights[" + s + "]", glm::normalize(pl.right));
-                shader_cloud_god_rays.setVec3("spotLightUps[" + s + "]", glm::normalize(pl.up));
-                shader_cloud_god_rays.setVec3("spotLightDirections[" + s + "]", glm::normalize(pl.direction));
-                shader_cloud_god_rays.setVec3("spotLightBarnTan[" + s + "]", glm::vec3(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f)));
-                shader_cloud_god_rays.setVec3("spotLightSizes[" + s + "]", glm::vec3(pl.width, pl.height, 0.0f));
-                shader_cloud_god_rays.setVec3("spotLightColors[" + s + "]", pl.color);
-                shader_cloud_god_rays.setFloat("spotLightIntensities[" + s + "]", pl.intensity * 250.0f);
-                shader_cloud_god_rays.setFloat("spotLightRanges[" + s + "]", pl.range);
-                shader_cloud_god_rays.setFloat("spotLightBeamStrengths[" + s + "]", pl.beamStrength);
-                if (hasSpotMats) {
-                    shader_cloud_god_rays.setMat4("spotShadowViewProjections[" + s + "]", capturedSpotMats[spotIdx]);
-                }
+                GodRaysSpotGPU& dst = ubo.spots[spotIdx];
+                dst.shadowViewProjection = hasSpotMats ? capturedSpotMats[spotIdx] : glm::mat4(1.0f);
+                dst.positionAndRange = glm::vec4(pl.position, pl.range);
+                dst.rightAndIntensity = glm::vec4(glm::normalize(pl.right), pl.intensity * 250.0f);
+                dst.upAndBeamStrength = glm::vec4(glm::normalize(pl.up), pl.beamStrength);
+                dst.directionAndPad = glm::vec4(glm::normalize(pl.direction), 0.0f);
+                dst.barnTanAndPad = glm::vec4(tanX, tanY, glm::clamp(pl.barnSoftness, 0.01f, 0.95f), 0.0f);
+                dst.sizeAndPad = glm::vec4(pl.width, pl.height, 0.0f, 0.0f);
+                dst.colorAndPad = glm::vec4(pl.color, 0.0f);
                 ++spotIdx;
             }
-            shader_cloud_god_rays.setInt("spotLightCount", spotIdx);
-            shader_cloud_god_rays.setBool("useSpotShadows", spotIdx > 0 && spotRhi.IsValid() && hasSpotMats);
-            shader_cloud_god_rays.setInt("spotShadowMap", static_cast<int>(ShaderBindings::GodRaysPass::kSpotShadowArray));
-            cmd.BindTexture(ShaderBindings::GodRaysPass::kSpotShadowArray, spotRhi);
 
-            shader_cloud_god_rays.setFloat("godRayDensity", parameters.godRayDensity);
-            shader_cloud_god_rays.setFloat("godRayAnisotropy", parameters.godRayAnisotropy);
-            shader_cloud_god_rays.setFloat("godRayMaxDistance", parameters.godRayMaxDistance);
-            shader_cloud_god_rays.setFloat("godRayHeightFalloff", parameters.godRayHeightFalloff);
-            const float cloudBottomY = parameters.cloudMapVolumeTranslation.y - parameters.cloudMapVolumeScale.y * 0.5f;
-            shader_cloud_god_rays.setFloat("cloudBottomY", cloudBottomY);
-            shader_cloud_god_rays.setInt("frameIndex", godRayFrameIndex++);
+            ubo.cameraPos = camPos;
+            ubo.lightIntensity = sunLightPtr->GetActiveIntensity();
+            ubo.lightDirection = sunDir;
+            ubo.godRayDensity = parameters.godRayDensity;
+            ubo.lightColor = sunLightPtr->GetActiveColor();
+            ubo.godRayAnisotropy = parameters.godRayAnisotropy;
+            ubo.godRayMaxDistance = parameters.godRayMaxDistance;
+            ubo.godRayHeightFalloff = parameters.godRayHeightFalloff;
+            ubo.cloudBottomY = parameters.cloudMapVolumeTranslation.y - parameters.cloudMapVolumeScale.y * 0.5f;
+            ubo.frameIndex = godRayFrameIndex++;
+            ubo.enableSunGodRays = enableSunRays ? 1 : 0;
+            ubo.hasSceneDepth = depthRhi.IsValid() ? 1 : 0;
+            ubo.useTerrainVolumeShadow = (enableSunRays && terrainRhi.IsValid()) ? 1 : 0;
+            ubo.spotLightCount = spotIdx;
+            ubo.useSpotShadows = (spotIdx > 0 && spotRhi.IsValid() && hasSpotMats) ? 1 : 0;
+
+            rhi::GetDevice().UpdateBuffer(m_godRaysUbo, 0, sizeof(ubo), &ubo);
+            cmd.BindShader(m_godRaysShader);
+            cmd.BindUniformBuffer(1, m_godRaysUbo, 0, sizeof(ubo));
+
+            cmd.BindTexture(ShaderBindings::GodRaysPass::kSceneDepth, depthRhi.IsValid() ? depthRhi : m_dummyDepth2D);
+            cmd.BindTexture(ShaderBindings::GodRaysPass::kCloudShadowCSM, cloudRhi.IsValid() ? cloudRhi : m_dummyCloudShadowArray);
+            cmd.BindTexture(ShaderBindings::GodRaysPass::kTerrainShadow, terrainRhi.IsValid() ? terrainRhi : m_dummyTerrainShadow2D);
+            cmd.BindTexture(ShaderBindings::GodRaysPass::kSpotShadowArray, spotRhi.IsValid() ? spotRhi : m_dummySpotShadowArray);
 
             cmd.Draw(3);
         }
@@ -362,8 +617,7 @@ void VolumetricCloud::AddGodRayPasses(
                 cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
                 cmd.BindVertexBuffer(0, {});
 
-                shader_cloud_god_rays_composite.use();
-                shader_cloud_god_rays_composite.setInt("godRayTexture", static_cast<int>(ShaderBindings::GodRaysPass::kCompositeHalfInput));
+                cmd.BindShader(m_godRaysCompositeShader);
                 cmd.BindTexture(ShaderBindings::GodRaysPass::kCompositeHalfInput, ctx.GetTexture(godRaysHalf));
                 cmd.Draw(3);
             }
@@ -381,28 +635,14 @@ void VolumetricCloud::RecordCloudDraw(
     bool outputLinear
 ) {
     if (!loaded || !cloudVolume) return;
+    EnsureShadersAndBuffers();
 
     rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
     rhi::ScopedDebugLabel label(cmd, "VolumetricCloud/Cube");
 
-    shader_volumetric_cloud.use();
-
     const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
     const glm::mat4 inverseModel = glm::inverse(model);
-
-    shader_volumetric_cloud.setMat4("model", model);
-    shader_volumetric_cloud.setMat4("inverseModel", inverseModel);
-    shader_volumetric_cloud.setMat4("view", camera.GetView());
-    shader_volumetric_cloud.setMat4("projection", camera.GetProjection());
-    shader_volumetric_cloud.setVec3("cameraPos", camera.GetPosition());
-
     const rhi::ViewportState vp = cmd.GetViewport();
-    shader_volumetric_cloud.setVec4("viewportRect", glm::vec4(vp.x, vp.y, vp.width, vp.height));
-    shader_volumetric_cloud.setMat4("invProjection", glm::inverse(camera.GetProjection()));
-    shader_volumetric_cloud.setMat4("invView", glm::inverse(camera.GetView()));
-    shader_volumetric_cloud.setBool("outputLinear", outputLinear);
-    shader_volumetric_cloud.setFloat("exposure", atmosphere.parameters.exposure);
-    shader_volumetric_cloud.setFloat("gamma", atmosphere.parameters.gamma);
 
     const bool moonDominant = sunLight.IsMoonDominant();
     const glm::vec3 activeDir = sunLight.GetActiveDirection();
@@ -437,61 +677,7 @@ void VolumetricCloud::RecordCloudDraw(
         cachedCloudSunColor = sunLight.GetActiveColor();
     }
 
-    shader_volumetric_cloud.setVec3("lightDirection", lightDirection);
-    shader_volumetric_cloud.setVec3("lightColor", cachedCloudSunColor);
-    shader_volumetric_cloud.setFloat("groundIntersectionAngle", cloudGroundIntersectionAngle);
-    shader_volumetric_cloud.setFloat("lightIntensity", sunLight.GetActiveIntensity() * parameters.sunLightMultiplier);
-    shader_volumetric_cloud.setFloat("extinction", parameters.extinction);
-    shader_volumetric_cloud.setFloat("cloudOpacity", parameters.cloudOpacity);
-
-    shader_volumetric_cloud.setFloat("densityScale", parameters.densityScale);
-    shader_volumetric_cloud.setFloat("anvilBias", parameters.anvilBias);
-    shader_volumetric_cloud.setFloat("cloudCoverageBlend", parameters.cloudCoverageBlend);
-    shader_volumetric_cloud.setBool("animateCoverageBlend", parameters.animateCoverageBlend);
-    shader_volumetric_cloud.setFloat("coverageBlendAmplitude", parameters.coverageBlendAmplitude);
-    shader_volumetric_cloud.setFloat("coverageBlendSpeed", parameters.coverageBlendSpeed);
-    shader_volumetric_cloud.setFloat("cloudMapScale", parameters.cloudMapScale);
-
-    shader_volumetric_cloud.setBool("useLowFreqNoise", parameters.useLowFreqNoise);
-    shader_volumetric_cloud.setBool("useHighFreqNoise", parameters.useHighFreqNoise);
-    shader_volumetric_cloud.setBool("useHeightProfile", parameters.useHeightProfile);
-    shader_volumetric_cloud.setBool("useBaseReduction", parameters.useBaseReduction);
-    shader_volumetric_cloud.setVec4("stratusProfile", parameters.stratusProfile);
-    shader_volumetric_cloud.setVec4("stratocumulusProfile", parameters.stratocumulusProfile);
-    shader_volumetric_cloud.setVec4("cumulusProfile", parameters.cumulusProfile);
-    shader_volumetric_cloud.setFloat("lowFreqNoiseScale", parameters.lowFreqNoiseScale);
-    shader_volumetric_cloud.setFloat("highFreqNoiseScale", parameters.highFreqNoiseScale);
-    shader_volumetric_cloud.setFloat("erosionStrength", parameters.erosionStrength);
-
-    shader_volumetric_cloud.setFloat("windSpeed", parameters.windSpeed);
-    shader_volumetric_cloud.setFloat("noiseSpeed", parameters.noiseSpeed);
-    shader_volumetric_cloud.setVec3("windDirection", parameters.windDirection);
-    shader_volumetric_cloud.setFloat("time", Time::Now());
-    shader_volumetric_cloud.setFloat("cloudTopOffset", parameters.cloudTopOffset);
-
-    shader_volumetric_cloud.setInt("primarySteps", parameters.primarySteps);
-    shader_volumetric_cloud.setInt("lightSteps", parameters.lightSteps);
-    shader_volumetric_cloud.setFloat("rayJitterStrength", parameters.rayJitterStrength);
-    shader_volumetric_cloud.setInt("frameIndex", cloudFrameIndex++);
-    shader_volumetric_cloud.setFloat("transmittanceCutoff", parameters.transmittanceCutoff);
-    shader_volumetric_cloud.setFloat("phaseG", parameters.phaseG);
-    shader_volumetric_cloud.setFloat("silverIntensity", parameters.silverIntensity);
-    shader_volumetric_cloud.setFloat("silverSpread", parameters.silverSpread);
-    shader_volumetric_cloud.setInt("multiScatterOctaves", parameters.multiScatterOctaves);
-    shader_volumetric_cloud.setFloat("multiScatterAttenuation", parameters.multiScatterAttenuation);
-    shader_volumetric_cloud.setFloat("multiScatterExtinction", parameters.multiScatterExtinction);
-    shader_volumetric_cloud.setFloat("multiScatterEccentricity", parameters.multiScatterEccentricity);
-    shader_volumetric_cloud.setFloat("heightExponentTop", parameters.heightExponentTop);
-    shader_volumetric_cloud.setBool("useVerticalProbability", parameters.useVerticalProbability);
-    shader_volumetric_cloud.setFloat("lightingDensityLodScale", parameters.lightingDensityLodScale);
-
     const bool applyAerialPerspective = useAerialPerspective && atmosphere.parameters.useAerialPerspective && aerialPerspectiveTex.IsValid();
-    shader_volumetric_cloud.setBool("useAerialPerspective", applyAerialPerspective);
-    shader_volumetric_cloud.setFloat("aerialPerspectiveMaxDistance", atmosphere.parameters.aerialPerspectiveMaxDistance);
-    shader_volumetric_cloud.setFloat("aerialPerspectiveDistanceScale", parameters.aerialPerspectiveDistanceScale);
-    shader_volumetric_cloud.setInt("aerialPerspectiveSliceCount", glm::max(atmosphere.parameters.aerialPerspectiveSize, 1));
-    shader_volumetric_cloud.setInt("aerialPerspectiveVolume", static_cast<int>(ShaderBindings::CloudPass::kAerialPerspective3D));
-
     const bool hasSkyIBL = ibl.skyIrradianceArray.IsValid();
     const float activeLat = sunLight.GetActiveLatitude();
     const float skySlice = IBL::LatitudeToSlice(activeLat);
@@ -500,27 +686,85 @@ void VolumetricCloud::RecordCloudDraw(
     const float skySliceBlend = skySlice - skySlice0;
     const float activeHorizonFade = glm::smoothstep(-6.0f, -2.0f, activeLat);
     const glm::vec3 cloudSkyIblScale = activeTint * (sunLight.GetActiveIntensity() * 0.1f * activeHorizonFade);
-    shader_volumetric_cloud.setBool("useSkyIBL", hasSkyIBL);
-    shader_volumetric_cloud.setFloat("skyIblSlice0", skySlice0);
-    shader_volumetric_cloud.setFloat("skyIblSlice1", skySlice1);
-    shader_volumetric_cloud.setFloat("skyIblBlend", skySliceBlend);
-    shader_volumetric_cloud.setVec3("skyIblScale", cloudSkyIblScale);
-    shader_volumetric_cloud.setInt("skyIrradianceArray", static_cast<int>(ShaderBindings::CloudPass::kSkyIrradianceArray));
 
-    shader_volumetric_cloud.setInt("lowFreqNoiseTex", static_cast<int>(ShaderBindings::CloudPass::kLowFreqNoise3D));
-    shader_volumetric_cloud.setInt("highFreqNoiseTex", static_cast<int>(ShaderBindings::CloudPass::kHighFreqNoise3D));
-    shader_volumetric_cloud.setInt("cloudMapTex", static_cast<int>(ShaderBindings::CloudPass::kWeatherMap2D));
-    shader_volumetric_cloud.setInt("heightTex", static_cast<int>(ShaderBindings::CloudPass::kHeightLUT2D));
+    VolumetricCloudUBO ubo{};
+    ubo.model = model;
+    ubo.inverseModel = inverseModel;
+    ubo.view = camera.GetView();
+    ubo.projection = camera.GetProjection();
+    ubo.invProjection = glm::inverse(camera.GetProjection());
+    ubo.invView = glm::inverse(camera.GetView());
+    ubo.viewportRect = glm::vec4(vp.x, vp.y, vp.width, vp.height);
+    ubo.stratusProfile = parameters.stratusProfile;
+    ubo.stratocumulusProfile = parameters.stratocumulusProfile;
+    ubo.cumulusProfile = parameters.cumulusProfile;
+    ubo.cameraPos = camera.GetPosition();
+    ubo.exposure = atmosphere.parameters.exposure;
+    ubo.lightDirection = lightDirection;
+    ubo.gamma = atmosphere.parameters.gamma;
+    ubo.lightColor = cachedCloudSunColor;
+    ubo.lightIntensity = sunLight.GetActiveIntensity() * parameters.sunLightMultiplier;
+    ubo.windDirection = parameters.windDirection;
+    ubo.groundIntersectionAngle = cloudGroundIntersectionAngle;
+    ubo.skyIblScale = cloudSkyIblScale;
+    ubo.densityScale = parameters.densityScale;
+    ubo.extinction = parameters.extinction;
+    ubo.cloudOpacity = parameters.cloudOpacity;
+    ubo.cloudTopOffset = parameters.cloudTopOffset;
+    ubo.anvilBias = parameters.anvilBias;
+    ubo.cloudCoverageBlend = parameters.cloudCoverageBlend;
+    ubo.coverageBlendAmplitude = parameters.coverageBlendAmplitude;
+    ubo.coverageBlendSpeed = parameters.coverageBlendSpeed;
+    ubo.lowFreqNoiseScale = parameters.lowFreqNoiseScale;
+    ubo.highFreqNoiseScale = parameters.highFreqNoiseScale;
+    ubo.erosionStrength = parameters.erosionStrength;
+    ubo.cloudMapScale = parameters.cloudMapScale;
+    ubo.windSpeed = parameters.windSpeed;
+    ubo.noiseSpeed = parameters.noiseSpeed;
+    ubo.time = Time::Now();
+    ubo.rayJitterStrength = parameters.rayJitterStrength;
+    ubo.transmittanceCutoff = parameters.transmittanceCutoff;
+    ubo.phaseG = parameters.phaseG;
+    ubo.silverIntensity = parameters.silverIntensity;
+    ubo.silverSpread = parameters.silverSpread;
+    ubo.multiScatterAttenuation = parameters.multiScatterAttenuation;
+    ubo.multiScatterExtinction = parameters.multiScatterExtinction;
+    ubo.multiScatterEccentricity = parameters.multiScatterEccentricity;
+    ubo.heightExponentTop = parameters.heightExponentTop;
+    ubo.lightingDensityLodScale = parameters.lightingDensityLodScale;
+    ubo.aerialPerspectiveMaxDistance = atmosphere.parameters.aerialPerspectiveMaxDistance;
+    ubo.aerialPerspectiveDistanceScale = parameters.aerialPerspectiveDistanceScale;
+    ubo.skyIblSlice0 = skySlice0;
+    ubo.skyIblSlice1 = skySlice1;
+    ubo.skyIblBlend = skySliceBlend;
+    ubo.primarySteps = parameters.primarySteps;
+    ubo.lightSteps = parameters.lightSteps;
+    ubo.frameIndex = cloudFrameIndex++;
+    ubo.multiScatterOctaves = parameters.multiScatterOctaves;
+    ubo.aerialPerspectiveSliceCount = glm::max(atmosphere.parameters.aerialPerspectiveSize, 1);
+    ubo.outputLinear = outputLinear ? 1 : 0;
+    ubo.animateCoverageBlend = parameters.animateCoverageBlend ? 1 : 0;
+    ubo.useLowFreqNoise = parameters.useLowFreqNoise ? 1 : 0;
+    ubo.useHighFreqNoise = parameters.useHighFreqNoise ? 1 : 0;
+    ubo.useHeightProfile = parameters.useHeightProfile ? 1 : 0;
+    ubo.useBaseReduction = parameters.useBaseReduction ? 1 : 0;
+    ubo.useVerticalProbability = parameters.useVerticalProbability ? 1 : 0;
+    ubo.useAerialPerspective = applyAerialPerspective ? 1 : 0;
+    ubo.useSkyIBL = hasSkyIBL ? 1 : 0;
+
+    rhi::GetDevice().UpdateBuffer(m_cloudUbo, 0, sizeof(ubo), &ubo);
+    cmd.BindShader(m_cloudShader);
+    cmd.BindUniformBuffer(1, m_cloudUbo, 0, sizeof(ubo));
 
     cmd.BindTexture(ShaderBindings::CloudPass::kLowFreqNoise3D, m_lowFreqNoiseTex);
     cmd.BindTexture(ShaderBindings::CloudPass::kHighFreqNoise3D, m_highFreqNoiseTex);
     cmd.BindTexture(ShaderBindings::CloudPass::kWeatherMap2D, m_cloudMapTex);
     cmd.BindTexture(ShaderBindings::CloudPass::kHeightLUT2D, m_heightTex);
-    if (applyAerialPerspective) {
-        cmd.BindTexture(ShaderBindings::CloudPass::kAerialPerspective3D, aerialPerspectiveTex);
-    }
+    cmd.BindTexture(ShaderBindings::CloudPass::kAerialPerspective3D, applyAerialPerspective ? aerialPerspectiveTex : m_highFreqNoiseTex);
     if (hasSkyIBL) {
         ibl.BindSkyIrradianceArray(ShaderBindings::CloudPass::kSkyIrradianceArray);
+    } else {
+        cmd.BindTexture(ShaderBindings::CloudPass::kSkyIrradianceArray, m_dummySkyCubeArray);
     }
 
     const glm::vec3 localCameraPos = glm::vec3(
@@ -536,17 +780,45 @@ void VolumetricCloud::RecordCloudDraw(
     cmd.SetRasterState({ cameraInsideVolume ? rhi::CullMode::Front : rhi::CullMode::Back, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
     cmd.SetBlendState({ true, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha });
 
-    cloudVolume->Draw();
+    cubeModel.DrawGeometry();
 }
 
 void VolumetricCloud::Unload() {
     if (rhi::HasDevice()) {
         rhi::RHIDevice& device = rhi::GetDevice();
+        if (m_cloudShader) device.DestroyShader(m_cloudShader);
+        if (m_cloudShadowShader) device.DestroyShader(m_cloudShadowShader);
+        if (m_godRaysShader) device.DestroyShader(m_godRaysShader);
+        if (m_godRaysCompositeShader) device.DestroyShader(m_godRaysCompositeShader);
+
+        if (m_cloudUbo) device.DestroyBuffer(m_cloudUbo);
+        if (m_cloudShadowUbo) device.DestroyBuffer(m_cloudShadowUbo);
+        if (m_godRaysUbo) device.DestroyBuffer(m_godRaysUbo);
+
+        if (m_dummyDepth2D) device.DestroyTexture(m_dummyDepth2D);
+        if (m_dummyTerrainShadow2D) device.DestroyTexture(m_dummyTerrainShadow2D);
+        if (m_dummyCloudShadowArray) device.DestroyTexture(m_dummyCloudShadowArray);
+        if (m_dummySpotShadowArray) device.DestroyTexture(m_dummySpotShadowArray);
+        if (m_dummySkyCubeArray) device.DestroyTexture(m_dummySkyCubeArray);
+
         if (m_lowFreqNoiseTex) device.DestroyTexture(m_lowFreqNoiseTex);
         if (m_highFreqNoiseTex) device.DestroyTexture(m_highFreqNoiseTex);
         if (m_cloudMapTex) device.DestroyTexture(m_cloudMapTex);
         if (m_heightTex) device.DestroyTexture(m_heightTex);
     }
+
+    m_cloudShader = {};
+    m_cloudShadowShader = {};
+    m_godRaysShader = {};
+    m_godRaysCompositeShader = {};
+    m_cloudUbo = {};
+    m_cloudShadowUbo = {};
+    m_godRaysUbo = {};
+    m_dummyDepth2D = {};
+    m_dummyTerrainShadow2D = {};
+    m_dummyCloudShadowArray = {};
+    m_dummySpotShadowArray = {};
+    m_dummySkyCubeArray = {};
 
     m_lowFreqNoiseTex = {};
     m_highFreqNoiseTex = {};
@@ -559,50 +831,49 @@ void VolumetricCloud::Unload() {
     loaded = false;
 }
 
-void VolumetricCloud::BindAnalyticShadowUniforms(Shader& shader, const SunLight& sunLight) const {
+void VolumetricCloud::FillAnalyticShadowParams(const SunLight& sunLight, AnalyticCloudShadowParamsGPU& outParams) const {
+    outParams = AnalyticCloudShadowParamsGPU{};
     const glm::vec3 activeDir = sunLight.GetActiveDirection();
     const glm::vec3 sunDir = glm::length(activeDir) > 0.0001f
         ? glm::normalize(activeDir)
         : glm::vec3(0.0f, 1.0f, 0.0f);
     const bool active = loaded && cloudVolume != nullptr && parameters.castCloudShadow && parameters.cloudShadowStrength > 0.0f && sunDir.y > 0.03f;
 
-    shader.use();
-    shader.setBool("useAnalyticCloudShadow", active);
-    shader.setFloat("cloudShadowStrength", parameters.cloudShadowStrength);
-    shader.setFloat("cloudGroundShadowScale", parameters.cloudGroundShadowScale);
-    shader.setFloat("cloudGroundShadowThreshold", parameters.cloudGroundShadowThreshold);
-    shader.setFloat("cloudGroundShadowMin", parameters.cloudGroundShadowMin);
-    shader.setInt("cloudLowFreqNoiseTex", static_cast<int>(ShaderBindings::MainPass::kCloudLowFreqNoise));
-    shader.setInt("cloudMapTex", static_cast<int>(ShaderBindings::MainPass::kCloudWeatherMap));
-    shader.setInt("cloudHeightTex", static_cast<int>(ShaderBindings::MainPass::kCloudHeightLUT));
+    outParams.enabled = active ? 1 : 0;
+    outParams.shadowStrength = parameters.cloudShadowStrength;
+    outParams.groundShadowScale = parameters.cloudGroundShadowScale;
+    outParams.groundShadowThreshold = parameters.cloudGroundShadowThreshold;
+    outParams.groundShadowMin = parameters.cloudGroundShadowMin;
     if (!active) return;
 
     const glm::mat4 model = cloudVolume->GetTransform().GetModelMatrix();
-    shader.setVec3("cloudShadowSunDir", sunDir);
-    shader.setMat4("cloudVolumeInverseModel", glm::inverse(model));
-    shader.setFloat("cloudVolumeCenterY", parameters.cloudMapVolumeTranslation.y);
-    shader.setFloat("cloudVolumeHeight", parameters.cloudMapVolumeScale.y);
-    shader.setFloat("cloudEffectiveExtinction", parameters.extinction * parameters.densityScale * glm::clamp(parameters.cloudOpacity, 0.0f, 1.0f));
-    shader.setFloat("cloudTopOffset", parameters.cloudTopOffset);
-    shader.setFloat("cloudAnvilBias", parameters.anvilBias);
-    shader.setFloat("cloudCoverageBlend", parameters.cloudCoverageBlend);
-    shader.setBool("cloudAnimateCoverageBlend", parameters.animateCoverageBlend);
-    shader.setFloat("cloudCoverageBlendAmplitude", parameters.coverageBlendAmplitude);
-    shader.setFloat("cloudCoverageBlendSpeed", parameters.coverageBlendSpeed);
-    shader.setBool("cloudUseLowFreqNoise", parameters.useLowFreqNoise);
-    shader.setBool("cloudUseHeightProfile", parameters.useHeightProfile);
-    shader.setBool("cloudUseBaseReduction", parameters.useBaseReduction);
-    shader.setVec4("cloudStratusProfile", parameters.stratusProfile);
-    shader.setVec4("cloudStratocumulusProfile", parameters.stratocumulusProfile);
-    shader.setVec4("cloudCumulusProfile", parameters.cumulusProfile);
-    shader.setFloat("cloudLowFreqNoiseScale", parameters.lowFreqNoiseScale);
-    shader.setFloat("cloudMapScale", parameters.cloudMapScale);
-    shader.setVec3("cloudWindDirection", parameters.windDirection);
-    shader.setFloat("cloudWindSpeed", parameters.windSpeed);
-    shader.setFloat("cloudNoiseSpeed", parameters.noiseSpeed);
-    shader.setFloat("cloudTime", Time::Now());
+    outParams.volumeInverseModel = glm::inverse(model);
+    outParams.stratusProfile = parameters.stratusProfile;
+    outParams.stratocumulusProfile = parameters.stratocumulusProfile;
+    outParams.cumulusProfile = parameters.cumulusProfile;
+    outParams.sunDir = sunDir;
+    outParams.windDirection = parameters.windDirection;
+    outParams.volumeCenterY = parameters.cloudMapVolumeTranslation.y;
+    outParams.volumeHeight = parameters.cloudMapVolumeScale.y;
+    outParams.effectiveExtinction = parameters.extinction * parameters.densityScale * glm::clamp(parameters.cloudOpacity, 0.0f, 1.0f);
+    outParams.topOffset = parameters.cloudTopOffset;
+    outParams.anvilBias = parameters.anvilBias;
+    outParams.coverageBlend = parameters.cloudCoverageBlend;
+    outParams.coverageBlendAmplitude = parameters.coverageBlendAmplitude;
+    outParams.coverageBlendSpeed = parameters.coverageBlendSpeed;
+    outParams.lowFreqNoiseScale = parameters.lowFreqNoiseScale;
+    outParams.cloudMapScale = parameters.cloudMapScale;
+    outParams.windSpeed = parameters.windSpeed;
+    outParams.noiseSpeed = parameters.noiseSpeed;
+    outParams.time = Time::Now();
+    outParams.animateCoverageBlend = parameters.animateCoverageBlend ? 1 : 0;
+    outParams.useLowFreqNoise = parameters.useLowFreqNoise ? 1 : 0;
+    outParams.useHeightProfile = parameters.useHeightProfile ? 1 : 0;
+    outParams.useBaseReduction = parameters.useBaseReduction ? 1 : 0;
+}
 
-    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+void VolumetricCloud::BindAnalyticShadowTextures(rhi::RHICommandList& cmd) const {
+    if (!loaded) return;
     cmd.BindTexture(ShaderBindings::MainPass::kCloudLowFreqNoise, m_lowFreqNoiseTex);
     cmd.BindTexture(ShaderBindings::MainPass::kCloudWeatherMap, m_cloudMapTex);
     cmd.BindTexture(ShaderBindings::MainPass::kCloudHeightLUT, m_heightTex);

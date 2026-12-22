@@ -8,6 +8,10 @@
 #include "renderer/Texture.h"
 #include "rhi/RHITypes.h"
 
+namespace rhi {
+class RHICommandList;
+}
+
 struct Vertex {
     glm::vec3 Position;
     glm::vec3 Normal;
@@ -15,8 +19,6 @@ struct Vertex {
     glm::vec3 Tangent;
     float TangentSign = 1.0f;
 };
-
-class Shader;
 
 // Linear factors multiply texture samples; white fallback textures preserve them.
 struct PBRMaterial {
@@ -40,7 +42,8 @@ public:
     std::pair<glm::vec3, glm::vec3> FlattenArea(const glm::vec2& center, float height, float radius, float transitionWidth);
 
     void Draw();
-    void Draw(Shader& shader);
+    void DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle overrideMaterialUbo = {});
+    bool IsFloodGlass() const { return material.isFloodGlass; }
 
     Mesh(const Mesh&) = delete;
     Mesh& operator=(const Mesh&) = delete;
@@ -53,12 +56,16 @@ public:
           hasNormalMap(other.hasNormalMap),
           m_vbo(other.m_vbo),
           m_ebo(other.m_ebo),
+          m_materialUbo(other.m_materialUbo),
           vertex_count(other.vertex_count) {
         other.m_vbo = {};
         other.m_ebo = {};
+        other.m_materialUbo = {};
     }
 
 private:
+    void EnsureMaterialUBO();
+
     std::vector<Vertex> vertices;
     std::vector<unsigned int> indices;
     std::vector<Texture> textures;
@@ -66,5 +73,6 @@ private:
     bool hasNormalMap = false;
     rhi::BufferHandle m_vbo{};
     rhi::BufferHandle m_ebo{};
+    rhi::BufferHandle m_materialUbo{};
     std::size_t vertex_count = 0;
 };

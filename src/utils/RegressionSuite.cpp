@@ -19,9 +19,12 @@
 #include "renderer/Capture.h"
 #include "renderer/GTAO.h"
 #include "renderer/PostProcess.h"
+#include "renderer/SceneUniforms.h"
 #include "rendergraph/RenderGraph.h"
 #include "rendergraph/RenderGraphDebugPreview.h"
 #include "rhi/RHIDevice.h"
+#include "rhi/RHIResources.h"
+#include "rhi/ShaderReflection.h"
 #include "scene/Scene.h"
 #include "utils/RenderProfiler.h"
 
@@ -91,7 +94,7 @@ bool RunCaptureSuite(
     camera.SetDirection(glm::normalize(glm::vec3(0.85f, 0.05f, 0.52f)));
     scene.GetSunLight().latitude = 6.0f;
     scene.GetSunLight().UpdateDirection();
-    scene.GetAtmosphere().MarkParametersDirty();
+    scene.GetAtmosphere().MarkSunDirty();
     CopyCString(capture.fileName, sizeof(capture.fileName), kShotNames[3]);
     ok = capture.CaptureFrame(scene, camera, postProcess, profiler, kCaptureW, kCaptureH) && ok;
 
@@ -100,7 +103,7 @@ bool RunCaptureSuite(
     camera.SetDirection(defaultCamDir);
     scene.GetSunLight().latitude = defaultSunLat;
     scene.GetSunLight().UpdateDirection();
-    scene.GetAtmosphere().MarkParametersDirty();
+    scene.GetAtmosphere().MarkSunDirty();
     Time::SetFixedTime(std::nullopt);
 
     return ok;
@@ -310,6 +313,71 @@ bool RunRenderGraphVerification(
         }
     }
     LOG_INFO("[RG Verify PASS] DebugPreview verified across 2D, 2DArray, 3D, and Depth targets");
+
+    // 8) Verify Slang SPIR-V 1.5 + Reflection JSON artifacts & reflected UBO/PushConstant byte sizes across all 19 modules
+    struct SlangVerifyCase {
+        const char* modulePath;
+        uint32_t expectedUbo1Bytes;
+        uint32_t expectedPushBytes;
+    };
+    constexpr SlangVerifyCase kSlangModules[] = {
+        { "gtao/depth_prepass",                      128,  64 },
+        { "gtao/gtao",                               176,   0 },
+        { "gtao/gtao_blur",                            0,  80 },
+        { "pbr/brdf_integrate",                        0,   0 },
+        { "pbr/irradiance_convolution",               64,  64 },
+        { "pbr/prefilter_convolution",                64,  80 },
+        { "pbr/pbr_ibl_test", sizeof(SceneFrameUBO), sizeof(ObjectPushData) },
+        { "post_process/bloom_downsample",             0,  32 },
+        { "post_process/bloom_upsample",               0,  16 },
+        { "post_process/post_process",                 0,  32 },
+        { "post_process/rg_debug_preview",             0,  64 },
+        { "post_process/taa",                        288,   0 },
+        { "shadow/shadow",     sizeof(ShadowPassUBO), sizeof(ShadowPushData) },
+        { "sky_atmosphere/sky_atmosphere",           544,  16 },
+        { "terrain/terrain",   sizeof(SceneFrameUBO), sizeof(ObjectPushData) },
+        { "volumetric_cloud/cloud_god_rays",         960,   0 },
+        { "volumetric_cloud/cloud_god_rays_composite", 0,   0 },
+        { "volumetric_cloud/cloud_shadow",           256,  64 },
+        { "volumetric_cloud/volumetric_cloud",       704,   0 },
+    };
+
+    for (const SlangVerifyCase& sc : kSlangModules) {
+        const rhi::ShaderProgramDesc desc = rhi::ShaderProgramDesc::FromSlang(sc.modulePath);
+        if (!std::filesystem::exists(desc.vertexShader.spirvPath) ||
+            !std::filesystem::exists(desc.fragmentShader.spirvPath) ||
+            !std::filesystem::exists(desc.vertexShader.filePath) ||
+            !std::filesystem::exists(desc.fragmentShader.filePath)) {
+            LOG_ERROR("[Slang Verify FAIL] Missing SPIR-V 1.5 or GLSL 460 artifact for '{}'", sc.modulePath);
+            allPassed = false;
+            continue;
+        }
+        rhi::ShaderReflection refl{};
+        if (!rhi::LoadShaderReflectionFromJsonFiles(
+                desc.vertexShader.reflectionJsonPath,
+                desc.fragmentShader.reflectionJsonPath,
+                refl)) {
+            LOG_ERROR("[Slang Verify FAIL] Failed parsing Slang reflection JSON for '{}'", sc.modulePath);
+            allPassed = false;
+            continue;
+        }
+        if (refl.pushConstantSize != sc.expectedPushBytes) {
+            LOG_ERROR("[Slang Verify FAIL] '{}': pushConstantSize={} != expected {}",
+                sc.modulePath, refl.pushConstantSize, sc.expectedPushBytes);
+            allPassed = false;
+        }
+        if (sc.expectedUbo1Bytes > 0) {
+            const rhi::ReflectedBinding* ubo1 = refl.FindBinding(0, 1);
+            if (!ubo1 || ubo1->byteSize != sc.expectedUbo1Bytes) {
+                LOG_ERROR("[Slang Verify FAIL] '{}': Set0 Binding1 UBO size={} != expected {}",
+                    sc.modulePath, ubo1 ? ubo1->byteSize : 0u, sc.expectedUbo1Bytes);
+                allPassed = false;
+            }
+        }
+    }
+    if (allPassed) {
+        LOG_INFO("[Slang Verify PASS] All 19 Slang shaders verified: SPIR-V 1.5 + GLSL 460 + Reflection JSON UBO/PushConstant layouts match C++ 100%");
+    }
 
     preview.Shutdown();
     graph.Shutdown();

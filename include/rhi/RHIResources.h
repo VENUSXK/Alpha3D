@@ -84,8 +84,9 @@ struct VertexInputDesc {
 
 struct ShaderSourceDesc {
     ShaderStage stage = ShaderStage::Vertex;
-    // M1-M2: path to GLSL file (or raw source). M3+: SPIR-V bytecode or Slang module output.
-    std::string filePath;
+    std::string filePath;           // OpenGL 4.6 GLSL artifact path
+    std::string spirvPath;          // Vulkan 1.4 SPIR-V 1.5 artifact path
+    std::string reflectionJsonPath; // slangc -reflection-json sidecar path
     std::vector<uint8_t> bytecode;
     std::string entryPoint = "main";
 };
@@ -97,6 +98,22 @@ struct ShaderProgramDesc {
     // Corresponds to VK_SHADER_CREATE_LINK_STAGE_BIT_EXT in VK_EXT_shader_object (slide 61)
     bool linkStages = true;
     const char* debugName = nullptr;
+
+    static ShaderProgramDesc FromSlang(const char* moduleRelPath, const char* debugLabel = nullptr) {
+        const std::string base = std::string("generated/shaders/") + (moduleRelPath ? moduleRelPath : "");
+        ShaderProgramDesc d{};
+        d.vertexShader.stage = ShaderStage::Vertex;
+        d.vertexShader.filePath = base + ".vert.glsl";
+        d.vertexShader.spirvPath = base + ".vert.spv";
+        d.vertexShader.reflectionJsonPath = base + ".vert.json";
+        d.fragmentShader.stage = ShaderStage::Fragment;
+        d.fragmentShader.filePath = base + ".frag.glsl";
+        d.fragmentShader.spirvPath = base + ".frag.spv";
+        d.fragmentShader.reflectionJsonPath = base + ".frag.json";
+        d.linkStages = true;
+        d.debugName = debugLabel ? debugLabel : moduleRelPath;
+        return d;
+    }
 };
 
 struct ClearColorValue {

@@ -43,4 +43,5 @@ private:
 
     rhi::ShaderHandle m_gtaoShader{};
     rhi::ShaderHandle m_blurShader{};
+    rhi::BufferHandle m_gtaoUbo{};
 };

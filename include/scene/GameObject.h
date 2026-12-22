@@ -1,11 +1,17 @@
 #pragma once
-#include <string>
+
 #include <cstdint>
 #include <optional>
+#include <string>
+
+#include "rhi/RHITypes.h"
 #include "utils/Transform.h"
 
+namespace rhi {
+class RHICommandList;
+}
+
 class Model;
-class Shader;
 
 struct LightComponent {
     glm::vec3 color = glm::vec3(1.0f);
@@ -20,18 +26,15 @@ struct PBRCustomComponent {
 
 class GameObject {
 public:
-    void Draw(Shader& overrideShader) const;
-
     std::optional<LightComponent> light;
     std::optional<PBRCustomComponent> pbr_custom_component;
 
-    GameObject(uint32_t id, std::string name, Model* model, Shader* shader);
+    GameObject(uint32_t id, std::string name, Model* model, rhi::ShaderHandle shader = {});
 
-    uint32_t GetID()   const { return id; }
+    uint32_t GetID() const { return id; }
     const std::string& GetName() const { return name; }
-    void SetName(const std::string& name) { this->name = name; }
+    void SetName(const std::string& newName) { this->name = newName; }
 
-    // Transform
     Transform& GetTransform() { return transform; }
     const Transform& GetTransform() const { return transform; }
     const std::array<glm::vec3, 8>& GetCorners() const { return transform.worldCorners; }
@@ -47,34 +50,30 @@ public:
 
     glm::vec3 GetPosition() const { return transform.position; }
     glm::vec3 GetRotation() const { return transform.rotation; }
-    glm::vec3 GetScale()    const { return transform.scale; }
+    glm::vec3 GetScale() const { return transform.scale; }
 
     void ResetTransform() { transform.Reset(); }
 
-    // Shader
     Model* GetModel() const { return model; }
     void SetModel(Model* newModel);
-    Shader* GetShader() const { return shader; }
-    void SetShader(Shader* shader) { this->shader = shader; }
+    rhi::ShaderHandle GetShader() const { return m_shader; }
+    void SetShader(rhi::ShaderHandle shader) { m_shader = shader; }
 
-    // Visibility
     bool IsVisible() const { return visible; }
     void SetVisible(bool v) { visible = v; }
     void ToggleVisible() { visible = !visible; }
 
-    // Draw
-    void Draw() const;
+    void DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle customMaterialUbo) const;
+    void DrawShadow(rhi::RHICommandList& cmd) const;
 
 private:
-
-
     uint32_t id;
     std::string name;
 
     Transform transform;
-    
-    Shader* shader = nullptr;
+
+    rhi::ShaderHandle m_shader{};
     Model* model = nullptr;
-    
+
     bool visible = true;
 };

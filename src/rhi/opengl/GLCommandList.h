@@ -42,15 +42,6 @@ public:
     void BindUniformBuffer(uint32_t slot, BufferHandle buffer, std::size_t offset, std::size_t size) override;
     void PushConstants(ShaderStage stages, const void* data, std::size_t size, std::size_t offset) override;
 
-    void SetUniformBool(const char* name, bool value) override;
-    void SetUniformInt(const char* name, int value) override;
-    void SetUniformFloat(const char* name, float value) override;
-    void SetUniformVec2(const char* name, const glm::vec2& value) override;
-    void SetUniformVec3(const char* name, const glm::vec3& value) override;
-    void SetUniformVec4(const char* name, const glm::vec4& value) override;
-    void SetUniformMat3(const char* name, const glm::mat3& value) override;
-    void SetUniformMat4(const char* name, const glm::mat4& value) override;
-
     void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) override;
     void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) override;
     void GenerateMipmaps(TextureHandle texture) override;

@@ -4,7 +4,7 @@
 #include <limits>
 
 #include "core/Log.h"
-#include "renderer/Shader.h"
+#include "renderer/SceneUniforms.h"
 #include "renderer/ShaderBindings.h"
 #include "renderer/Texture.h"
 #include "rhi/RHICommandList.h"
@@ -68,9 +68,11 @@ Mesh::~Mesh() {
         rhi::RHIDevice& device = rhi::GetDevice();
         if (m_vbo) device.DestroyBuffer(m_vbo);
         if (m_ebo) device.DestroyBuffer(m_ebo);
+        if (m_materialUbo) device.DestroyBuffer(m_materialUbo);
     }
     m_vbo = {};
     m_ebo = {};
+    m_materialUbo = {};
 }
 
 std::pair<glm::vec3, glm::vec3> Mesh::FlattenArea(const glm::vec2& center, float height, float radius, float transitionWidth) {
@@ -84,7 +86,6 @@ std::pair<glm::vec3, glm::vec3> Mesh::FlattenArea(const glm::vec2& center, float
         }
     }
 
-    // Rebuild the affected normals from the deformed triangles, including the transition ring.
     std::vector<glm::vec3> normals(vertices.size(), glm::vec3(0.0f));
     auto addNormal = [&](std::size_t a, std::size_t b, std::size_t c) {
         const glm::vec3 normal = glm::cross(vertices[b].Position - vertices[a].Position, vertices[c].Position - vertices[a].Position);
@@ -133,6 +134,32 @@ void Mesh::FillMissingTextures() {
     if (!has("occlusion")) textures.emplace_back(DefaultTextures::White(), "occlusion");
 }
 
+void Mesh::EnsureMaterialUBO() {
+    if (m_materialUbo || !rhi::HasDevice()) return;
+    FillMissingTextures();
+
+    MeshMaterialUBO uboData{};
+    uboData.baseColorFactor = material.baseColorFactor;
+    uboData.roughnessFactor = material.roughnessFactor;
+    uboData.emissiveFactor = material.emissiveFactor;
+    uboData.metallicFactor = material.metallicFactor;
+    uboData.emissiveStrength = material.emissiveStrength;
+    uboData.normalScale = material.normalScale;
+    uboData.occlusionStrength = material.occlusionStrength;
+    uboData.isFloodLight = material.isFloodLight ? 1 : 0;
+    uboData.isFloodGlass = material.isFloodGlass ? 1 : 0;
+    uboData.hasNormalMap = hasNormalMap ? 1 : 0;
+    uboData.useCustomMaterial = 0;
+
+    rhi::BufferDesc desc{};
+    desc.size = sizeof(MeshMaterialUBO);
+    desc.usage = rhi::BufferUsage::Uniform;
+    desc.memoryUsage = rhi::MemoryUsage::DeviceLocal;
+    desc.initialData = &uboData;
+    desc.debugName = "Mesh_MaterialUBO";
+    m_materialUbo = rhi::GetDevice().CreateBuffer(desc);
+}
+
 void Mesh::Draw() {
     if (!m_vbo || !rhi::HasDevice()) return;
 
@@ -151,21 +178,12 @@ void Mesh::Draw() {
     cmd.BindVertexBuffer(0, {});
 }
 
-void Mesh::Draw(Shader& shader) {
-    // Procedural preview meshes also need valid material samplers.
-    FillMissingTextures();
-    shader.setVec3("material.baseColorFactor", material.baseColorFactor);
-    shader.setFloat("material.roughnessFactor", material.roughnessFactor);
-    shader.setFloat("material.metallicFactor", material.metallicFactor);
-    shader.setVec3("material.emissiveFactor", material.emissiveFactor);
-    shader.setFloat("material.emissiveStrength", material.emissiveStrength);
-    shader.setBool("material.isFloodLight", material.isFloodLight);
-    shader.setBool("material.isFloodGlass", material.isFloodGlass);
-    shader.setFloat("material.normalScale", material.normalScale);
-    shader.setFloat("material.occlusionStrength", material.occlusionStrength);
-    shader.setBool("material.hasNormalMap", hasNormalMap);
+void Mesh::DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle overrideMaterialUbo) {
+    EnsureMaterialUBO();
 
-    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    const rhi::BufferHandle activeUbo = overrideMaterialUbo.IsValid() ? overrideMaterialUbo : m_materialUbo;
+    cmd.BindUniformBuffer(2, activeUbo, 0, sizeof(MeshMaterialUBO));
+
     for (const auto& texture : textures) {
         const std::string& type = texture.GetType();
         int slot = -1;
@@ -174,9 +192,9 @@ void Mesh::Draw(Shader& shader) {
         else if (type == "arm")       slot = static_cast<int>(ShaderBindings::MainPass::kMaterialARM);
         else if (type == "emissive")  slot = static_cast<int>(ShaderBindings::MainPass::kMaterialEmissive);
         else if (type == "occlusion") slot = static_cast<int>(ShaderBindings::MainPass::kMaterialOcclusion);
-        if (slot < 0) continue;
-        shader.setInt("material." + type + "_1", slot);
-        cmd.BindTexture(static_cast<uint32_t>(slot), texture.GetHandle());
+        if (slot >= 0) {
+            cmd.BindTexture(static_cast<uint32_t>(slot), texture.GetHandle());
+        }
     }
     Draw();
 }
