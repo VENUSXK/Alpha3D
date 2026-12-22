@@ -13,9 +13,10 @@ public:
     glm::vec3 baseColor = glm::vec3(1.0f);
     glm::vec3 color = glm::vec3(1.0f);
     float intensity = 10.0f;
-    float diskAngularRadiusDeg = 0.85f;
-    float diskIntensity = 60.0f;
-    float haloIntensity = 0.35f;
+    // UE5 physical sun disk defaults: 0.27 deg half-angle (~0.54 deg apparent diameter) & high outer-space HDR luminance
+    float diskAngularRadiusDeg = 0.27f;
+    float diskIntensity = 120.0f;
+    float haloIntensity = 0.0f;
     bool usePCSS = true;
     float shadowLightSize = 0.01f;
     // Elevation angle (radians, <= 0) at which a ray from observerHeight intersects Earth's ground.
@@ -31,11 +32,12 @@ public:
     glm::vec3 moonColor = glm::vec3(0.0f);
     float moonIntensity = 1.0f;
 
-    // Automatic Day/Night vertical orbital cycle (Sun rises from bottom -> zenith -> sets -> Moon rises)
+    // Automatic Day/Night inclined orbital cycle (mid/high-latitude arc across the sky, Moon diametrically opposite)
     bool autoCycle = true;
-    float cycleSpeedDegPerSec = 0.5f;
+    float cycleSpeedDegPerSec = -0.5f;
     float orbitAzimuth = 100.0f;
-    float orbitAngle = 33.4f;
+    float orbitTilt = 40.0f;
+    float orbitAngle = 45.0f;
 
     void UpdateDirection();
     void ApplyOrbitAngle();

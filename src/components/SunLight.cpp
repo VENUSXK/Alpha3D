@@ -1,5 +1,6 @@
 #include "components/SunLight.h"
 #include "renderer/LUT.h"
+#include <algorithm>
 #include <cmath>
 
 static float WrapDegrees180(float deg) {
@@ -19,36 +20,73 @@ static glm::vec2 TransmittanceParamsToUv(float viewRadius, float zenithCos, floa
     return glm::clamp(glm::vec2(horizontalUv, radiusHeight / glm::max(atmosphereHeight, 0.000001f)), glm::vec2(0.0f), glm::vec2(1.0f));
 }
 
-SunLight::SunLight() { UpdateDirection(); }
+SunLight::SunLight() { ApplyOrbitAngle(); }
 
 void SunLight::UpdateDirection() {
     latitude = glm::clamp(latitude, -90.0f, 90.0f);
-    orbitAzimuth = WrapDegrees180(longitude);
-    orbitAngle = latitude;
+    longitude = WrapDegrees180(longitude);
+    const float lonRad = glm::radians(longitude);
+    const float latRad = glm::radians(latitude);
+    direction = glm::normalize(glm::vec3(
+        std::cos(latRad) * std::cos(lonRad),
+        std::sin(latRad),
+        std::cos(latRad) * std::sin(lonRad)
+    ));
+
+    // Synchronize inclined orbital parameters so auto-cycle continues smoothly without jumping
+    const float tiltRad = glm::radians(glm::clamp(orbitTilt, -85.0f, 85.0f));
+    const float cosTilt = std::max(std::cos(tiltRad), 1e-4f);
+    const float sinA = glm::clamp(direction.y / cosTilt, -1.0f, 1.0f);
+    orbitAngle = glm::degrees(std::asin(sinA));
     if (orbitAngle < 0.0f) orbitAngle += 360.0f;
-    ApplyOrbitAngle();
+    const float cosA = std::cos(glm::radians(orbitAngle));
+    const float sideOffset = sinA * std::sin(tiltRad);
+    orbitAzimuth = WrapDegrees180(longitude - glm::degrees(std::atan2(sideOffset, std::max(cosA, 1e-4f))));
+
+    if (lockMoonOppositeSun) {
+        moonLongitude = WrapDegrees180(longitude + 180.0f);
+        moonLatitude = -latitude;
+        moonDirection = -direction;
+    } else {
+        moonLatitude = glm::clamp(moonLatitude, -90.0f, 90.0f);
+        const float moonLonRad = glm::radians(moonLongitude);
+        const float moonLatRad = glm::radians(moonLatitude);
+        moonDirection = glm::normalize(glm::vec3(
+            std::cos(moonLatRad) * std::cos(moonLonRad),
+            std::sin(moonLatRad),
+            std::cos(moonLatRad) * std::sin(moonLonRad)
+        ));
+    }
+    MarkColorDirty();
 }
 
 void SunLight::ApplyOrbitAngle() {
     orbitAngle = std::fmod(orbitAngle, 360.0f);
     if (orbitAngle < 0.0f) orbitAngle += 360.0f;
     orbitAzimuth = WrapDegrees180(orbitAzimuth);
+    orbitTilt = glm::clamp(orbitTilt, -85.0f, 85.0f);
 
     const float angleRad = glm::radians(orbitAngle);
     const float azimRad = glm::radians(orbitAzimuth);
+    const float tiltRad = glm::radians(orbitTilt);
     const float cosA = std::cos(angleRad);
     const float sinA = std::sin(angleRad);
 
-    // Smooth 360-deg vertical orbit: rises from bottom horizon (0 deg) -> zenith (90 deg)
-    // -> opposite sunset (180 deg) -> midnight nadir (270 deg) while Moon rises opposite!
-    direction = glm::normalize(glm::vec3(
-        cosA * std::cos(azimRad),
-        sinA,
-        cosA * std::sin(azimRad)
-    ));
+    // Orthonormal tilted orbital frame (models mid/high observer latitude):
+    // - eastAxis: horizon crossing axis at orbitAngle = 0° / 180°
+    // - tiltedUp: peak axis tilted off zenith by orbitTilt (peak elevation = 90° - |orbitTilt|)
+    const glm::vec3 eastAxis(std::cos(azimRad), 0.0f, std::sin(azimRad));
+    const glm::vec3 sideAxis(-std::sin(azimRad), 0.0f, std::cos(azimRad));
+    const glm::vec3 tiltedUp(
+        std::sin(tiltRad) * sideAxis.x,
+        std::cos(tiltRad),
+        std::sin(tiltRad) * sideAxis.z
+    );
 
-    latitude = glm::degrees(std::asin(glm::clamp(sinA, -1.0f, 1.0f)));
-    longitude = WrapDegrees180(cosA >= 0.0f ? orbitAzimuth : (orbitAzimuth + 180.0f));
+    direction = glm::normalize(cosA * eastAxis + sinA * tiltedUp);
+
+    latitude = glm::degrees(std::asin(glm::clamp(direction.y, -1.0f, 1.0f)));
+    longitude = WrapDegrees180(glm::degrees(std::atan2(direction.z, direction.x)));
 
     if (lockMoonOppositeSun) {
         moonLongitude = WrapDegrees180(longitude + 180.0f);
