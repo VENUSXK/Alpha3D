@@ -51,12 +51,13 @@ public:
 
     void BeginDetails(GameObject& game_object);
     void BeginHierarchy(Scene& scene);
+    void BeginScene(Scene& scene);
     std::string GetFont() { return font_name; }
     bool Hover() const;
     bool WantCaptureKeyboard() const;
     void BeginCamera(Camera& camera);
     bool BeginSunLight(SunLight& sunLight);
-    void BeginPointLights(std::vector<PointLight>& pointLights, int& penumbraLight);
+    void BeginPointLights(std::vector<PointLight>& pointLights, int& penumbraLight, bool* autoNightLights = nullptr, float nightLightFactor = 1.0f);
     bool BeginSkyAtmosphere(SkyAtmosphere& sky);
     bool BeginVolumetricCloud(VolumetricCloud& cloud);
     void BeginGTAO(GTAO& gtao);
@@ -76,4 +77,5 @@ private:
 
     std::string font_name;
     ImFont* font_small = nullptr;
+    ImFont* font_overlay = nullptr;
 };

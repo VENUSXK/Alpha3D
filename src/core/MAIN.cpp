@@ -240,57 +240,52 @@ int main(int argc, char** argv)
                 auto drawEditorPanel = [&]() {
                     A3_PROFILE_PASS(profiler, "Editor UI");
                     if (editor.IsUIVisible()) {
-                        const char* backendLabel = isVulkan ? "Vulkan 1.4" : "OpenGL 4.6";
+                        const char* backendLabel = isVulkan ? "vulkan1.4" : "opengl4.6";
                         editor.DrawStatusOverlay(backendLabel, framebufferWidth, framebufferHeight, profiler);
                         editor.DrawCaptureGuideOverlay(capture);
 
                         const float uiScale = std::max(window.GetCurrentScale(), 1.0f);
-                        const float startX = 12.0f * uiScale;
-                        const float startY = 12.0f * uiScale;
+                        const float pad = 12.0f * uiScale;
                         const float rowStep = 28.0f * uiScale;
-                        const float defaultPanelW = 420.0f * uiScale;
-                        const float defaultPanelH = 460.0f * uiScale;
+                        const float mainPanelW = 420.0f * uiScale;
+                        const float sideColX = pad + mainPanelW + pad;
 
-                        auto setupCollapsedPanel = [&](int slotIndex, float w, float h) {
-                            ImGui::SetNextWindowPos(ImVec2(startX, startY + rowStep * static_cast<float>(slotIndex)), ImGuiCond_FirstUseEver);
-                            ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
-                            ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
-                        };
-
-                        setupCollapsedPanel(0, 520.0f * uiScale, 420.0f * uiScale);
-                        if (ImGui::Begin("Performance")) {
-                            editor.DrawPerformanceContent(profiler);
-                        }
-                        ImGui::End();
-
-                        setupCollapsedPanel(1, defaultPanelW, 560.0f * uiScale);
-                        if (ImGui::Begin("Features")) {
+                        // Main panel: expanded by default on first launch; all panels persist position/size/state via imgui.ini
+                        ImGui::SetNextWindowPos(ImVec2(pad, pad), ImGuiCond_FirstUseEver);
+                        ImGui::SetNextWindowSize(ImVec2(mainPanelW, 620.0f * uiScale), ImGuiCond_FirstUseEver);
+                        ImGui::SetNextWindowCollapsed(false, ImGuiCond_FirstUseEver);
+                        if (ImGui::Begin("features")) {
                             scene.RenderFeaturesEditor(editor, postProcess);
                             if (editor.HasPerformanceAffectingEdit()) profiler.ResetFrameHistory();
                         }
                         ImGui::End();
 
-                        setupCollapsedPanel(2, 340.0f * uiScale, 240.0f * uiScale);
-                        if (ImGui::Begin("Camera")) {
-                            editor.DrawCameraContent(camera);
-                        }
-                        ImGui::End();
+                        auto setupSecondaryPanel = [&](int slotIndex, float w, float h) {
+                            ImGui::SetNextWindowPos(ImVec2(sideColX, pad + rowStep * static_cast<float>(slotIndex)), ImGuiCond_FirstUseEver);
+                            ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
+                            ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+                        };
 
-                        setupCollapsedPanel(3, 340.0f * uiScale, 250.0f * uiScale);
-                        if (ImGui::Begin("Capture")) {
-                            editor.DrawCaptureContent(capture);
-                        }
-                        ImGui::End();
-
-                        setupCollapsedPanel(4, 460.0f * uiScale, 420.0f * uiScale);
-                        if (ImGui::Begin("RenderGraph")) {
-                            editor.DrawRenderGraphContent(renderGraph, debugPreviewState);
-                        }
-                        ImGui::End();
-
-                        setupCollapsedPanel(5, 360.0f * uiScale, 400.0f * uiScale);
-                        if (ImGui::Begin("Scene")) {
+                        // studio: unified scene (go selector + properties) + camera + capture
+                        setupSecondaryPanel(0, 380.0f * uiScale, 520.0f * uiScale);
+                        if (ImGui::Begin("studio")) {
                             scene.RenderSceneEditor(editor);
+                            editor.BeginCamera(camera);
+                            if (ImGui::CollapsingHeader("capture", ImGuiTreeNodeFlags_DefaultOpen)) {
+                                editor.DrawCaptureContent(capture);
+                            }
+                        }
+                        ImGui::End();
+
+                        setupSecondaryPanel(1, 520.0f * uiScale, 420.0f * uiScale);
+                        if (ImGui::Begin("performance")) {
+                            editor.DrawPerformanceContent(profiler);
+                        }
+                        ImGui::End();
+
+                        setupSecondaryPanel(2, 460.0f * uiScale, 420.0f * uiScale);
+                        if (ImGui::Begin("rendergraph")) {
+                            editor.DrawRenderGraphContent(renderGraph, debugPreviewState);
                         }
                         ImGui::End();
                     }

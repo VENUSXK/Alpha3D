@@ -26,20 +26,20 @@ void mouse_callback(GLFWwindow* glfw_window, float xpos, float ypos)
 }
 
 
-void Camera::ProcessMouseMovement(float xpos, float ypos) {
-
+void Camera::ProcessMouseMovement(double xpos, double ypos) {
     if (firstMouse) {
         lastX = xpos;
         lastY = ypos;
         firstMouse = false;
+        return;
     }
 
-    float xoffset = xpos - lastX;
-    float yoffset = lastY - ypos;
+    float xoffset = static_cast<float>(xpos - lastX);
+    float yoffset = static_cast<float>(lastY - ypos);
     lastX = xpos;
     lastY = ypos;
 
-    float sensitivity = 0.05f;
+    constexpr float sensitivity = 0.05f;
     xoffset *= sensitivity;
     yoffset *= sensitivity;
 
@@ -59,15 +59,37 @@ void Camera::ProcessMouseMovement(float xpos, float ypos) {
 }
 
 void Camera::ProcessEditorInput(Window* window, bool isViewportHovered) {
-    if (isViewportHovered || GetMoving())
-    {
-        double xpos, ypos;
-        glfwGetCursorPos(window->GetGLFWWindow(), &xpos, &ypos);
-        ProcessMouseMovement((float)xpos, (float)ypos);
+    GLFWwindow* glfw_window = window->GetGLFWWindow();
+    if (!glfw_window) return;
+
+    const bool rmbDown = (glfwGetMouseButton(glfw_window, GLFW_MOUSE_BUTTON_2) == GLFW_PRESS);
+    const bool wantMove = rmbDown && (moving || isViewportHovered);
+
+    if (wantMove) {
+        if (!moving) {
+            // Transition NORMAL -> DISABLED exactly once on RMB press; defer mouse-delta reading
+            // until the next frame so GLFW's Windows cursor-center warp never causes a camera snap.
+            moving = true;
+            firstMouse = true;
+            glfwSetInputMode(glfw_window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+            if (glfwRawMouseMotionSupported()) {
+                glfwSetInputMode(glfw_window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+            }
+            glfwGetCursorPos(glfw_window, &lastX, &lastY);
+        } else {
+            double xpos = 0.0, ypos = 0.0;
+            glfwGetCursorPos(glfw_window, &xpos, &ypos);
+            ProcessMouseMovement(xpos, ypos);
+        }
         ProcessInput(window);
-    }
-    else
-    {
+    } else {
+        if (moving) {
+            moving = false;
+            if (glfwRawMouseMotionSupported()) {
+                glfwSetInputMode(glfw_window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+            }
+            glfwSetInputMode(glfw_window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
         ResetMouseState();
     }
 }
@@ -97,49 +119,41 @@ void Camera::SetDirection(const glm::vec3& newDirection)
 
 void Camera::ProcessInput(Window* window)
 {
-    GLFWwindow * glfw_window = window->GetGLFWWindow();
-    if (glfwGetMouseButton(glfw_window, GLFW_MOUSE_BUTTON_2) == GLFW_PRESS) {
-        moving = true;
-
-        float cameraSpeed = moveSpeed * Time::DeltaTime();
-        if (glfwGetKey(glfw_window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) {
-            cameraSpeed *= 2; // adjust accordingly
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_UP)) {
-            position += cameraSpeed * direction;
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_DOWN)) {
-            position -= cameraSpeed * direction;
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_LEFT)) {
-            position -= glm::normalize(glm::cross(direction, up)) * cameraSpeed;
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_RIGHT)) {
-            position += glm::normalize(glm::cross(direction, up)) * cameraSpeed;
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_Q) == GLFW_PRESS) {
-            position -= glm::vec3(0.0f, 1.0f, 0.0f) * cameraSpeed;
-        }
-        if (glfwGetKey(glfw_window, GLFW_KEY_E) == GLFW_PRESS) {
-            position += glm::vec3(0.0f, 1.0f, 0.0f) * cameraSpeed;
-        }
-        glfwSetInputMode(glfw_window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-
-        position.y = glm::max(position.y, minHeight);
-        RebuildView();
-    }
-    else {
-        moving = false;
-
-        glfwSetInputMode(glfw_window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-        this->firstMouse = true;
-    }
+    GLFWwindow* glfw_window = window->GetGLFWWindow();
+    if (!glfw_window) return;
 
     this->direction = glm::normalize(direction);
-
-    glm::vec3 world_up = glm::vec3(0.0f, 1.0f, 0.0f);
+    const glm::vec3 world_up(0.0f, 1.0f, 0.0f);
     this->right = glm::normalize(glm::cross(this->direction, world_up));
     this->up = glm::normalize(glm::cross(this->right, this->direction));
+
+    if (moving) {
+        float cameraSpeed = moveSpeed * Time::DeltaTime();
+        if (glfwGetKey(glfw_window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) {
+            cameraSpeed *= 2.0f;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_UP) == GLFW_PRESS) {
+            position += cameraSpeed * direction;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_DOWN) == GLFW_PRESS) {
+            position -= cameraSpeed * direction;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_LEFT) == GLFW_PRESS) {
+            position -= right * cameraSpeed;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(glfw_window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+            position += right * cameraSpeed;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_Q) == GLFW_PRESS) {
+            position -= world_up * cameraSpeed;
+        }
+        if (glfwGetKey(glfw_window, GLFW_KEY_E) == GLFW_PRESS) {
+            position += world_up * cameraSpeed;
+        }
+
+        position.y = glm::max(position.y, minHeight);
+    }
+
     RebuildView();
 }
 

@@ -36,7 +36,7 @@ public:
     void SetProjection(glm::mat4 newProjection);
 
     void ProcessInput(Window* window);
-    void ProcessMouseMovement(float xpos, float ypos);
+    void ProcessMouseMovement(double xpos, double ypos);
     void ProcessEditorInput(Window* window, bool isViewportHovered);
 
     void RebuildView();
@@ -71,8 +71,8 @@ private:
 
     float yaw = -90.0f;
     float pitch = 0.0f;
-    float lastX;
-    float lastY;
+    double lastX = 0.0;
+    double lastY = 0.0;
 
     bool moving = false;
     bool firstMouse = true;
