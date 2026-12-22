@@ -218,6 +218,9 @@ bool RunRenderGraphVerification(
         graph.Execute(cmd, &profiler);
     };
 
+    const bool prevAutoNightLights = scene.IsAutoNightLightsEnabled();
+    scene.SetAutoNightLights(false);
+
     // Warm-up frame 1 (bakes one-time Sky IBL table & LUTs), then inspect steady-state Frame 2
     runFrame(true);
     runFrame(true);
@@ -334,8 +337,9 @@ bool RunRenderGraphVerification(
         { "post_process/rg_debug_preview",             0,  64 },
         { "post_process/taa",                        288,   0 },
         { "shadow/shadow",     sizeof(ShadowPassUBO), sizeof(ShadowPushData) },
-        { "sky_atmosphere/sky_atmosphere",           544,  16 },
+        { "sky_atmosphere/sky_atmosphere",           560,  16 },
         { "terrain/terrain",   sizeof(SceneFrameUBO), sizeof(ObjectPushData) },
+        { "volumetric_cloud/cloud_composite",          0,  16 },
         { "volumetric_cloud/cloud_god_rays",         960,   0 },
         { "volumetric_cloud/cloud_god_rays_composite", 0,   0 },
         { "volumetric_cloud/cloud_shadow",           256,  64 },
@@ -379,6 +383,7 @@ bool RunRenderGraphVerification(
         LOG_INFO("[Slang Verify PASS] All 19 Slang shaders verified: SPIR-V 1.5 + GLSL 460 + Reflection JSON UBO/PushConstant layouts match C++ 100%");
     }
 
+    scene.SetAutoNightLights(prevAutoNightLights);
     preview.Shutdown();
     graph.Shutdown();
     return allPassed;

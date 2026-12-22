@@ -575,7 +575,7 @@ void RenderGraph::Compile() {
 }
 
 void RenderGraph::Execute(rhi::RHICommandList& cmd, RenderProfiler* profiler) {
-    RenderGraphContext ctx(*this, cmd);
+    RenderGraphContext ctx(*this, cmd, profiler);
 
     for (uint32_t passIdx : m_executionOrder) {
         const PassNode& pass = m_passes[passIdx];

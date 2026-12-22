@@ -4,6 +4,8 @@
 
 #include "rendergraph/RenderGraphTypes.h"
 
+class RenderProfiler;
+
 namespace rhi {
 class RHICommandList;
 }
@@ -14,16 +16,18 @@ class RenderGraph;
 
 class RenderGraphContext {
 public:
-    RenderGraphContext(const RenderGraph& graph, rhi::RHICommandList& cmd)
-        : m_graph(graph), m_cmd(cmd) {
+    RenderGraphContext(const RenderGraph& graph, rhi::RHICommandList& cmd, RenderProfiler* profiler = nullptr)
+        : m_graph(graph), m_cmd(cmd), m_profiler(profiler) {
     }
 
     rhi::RHICommandList& GetCommandList() const { return m_cmd; }
+    RenderProfiler* GetProfiler() const { return m_profiler; }
     rhi::TextureHandle GetTexture(RGTextureHandle handle) const;
 
 private:
     const RenderGraph& m_graph;
     rhi::RHICommandList& m_cmd;
+    RenderProfiler* m_profiler = nullptr;
 };
 
 class RenderGraphBuilder {

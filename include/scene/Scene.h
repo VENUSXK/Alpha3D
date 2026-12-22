@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -54,7 +55,11 @@ public:
     IBL& GetIBL() { return ibl; }
     const SunLight& GetSunLight() const { return sunLight; }
     SunLight& GetSunLight() { return sunLight; }
+    const std::vector<PointLight>& GetPointLights() const { return pointLights; }
     std::vector<PointLight>& GetPointLights() { return pointLights; }
+    bool IsAutoNightLightsEnabled() const { return autoNightLights; }
+    void SetAutoNightLights(bool enabled) { autoNightLights = enabled; }
+    float GetNightLightFactor() const;
     const std::string& GetName() const { return name; }
     SkyAtmosphere& GetAtmosphere();
     const SkyAtmosphere& GetAtmosphere() const;
@@ -84,15 +89,23 @@ private:
     GameObject* testObject = nullptr;
 
     rhi::SamplerHandle m_spotCompareSampler{};
+    rhi::TextureHandle m_spotShadowArray{};
     rhi::TextureHandle m_dummySpotShadowDepth{};
     rhi::TextureHandle m_dummyAerial3D{};
     rhi::TextureHandle m_dummyGTAO2D{};
     int penumbraLight = -1;
+    bool autoNightLights = true;
     int shadowSize = 512;
     int surfaceShadowSize = 2048;
     int spotShadowSize = 1024;
     static constexpr int SURFACE_SHADOW_CASCADES = 4;
     static constexpr int MAX_SPOT_LIGHTS = 3;
+
+    bool m_spotShadowCacheValid = false;
+    int m_cachedActiveSpotCount = -1;
+    uint64_t m_cachedSceneGeometryHash = 0;
+    std::array<glm::mat4, MAX_SPOT_LIGHTS> m_cachedSpotMatrices{};
+    std::array<glm::vec4, MAX_SPOT_LIGHTS> m_cachedSpotEmitters{};
 
     std::vector<std::unique_ptr<GameObject>> game_objects;
     std::unique_ptr<SkyAtmosphere> atmosphere;
