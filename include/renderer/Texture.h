@@ -22,6 +22,24 @@ private:
 
 class Texture {
 public:
+    struct DecodedImage {
+        int width = 0;
+        int height = 0;
+        rhi::PixelDataFormat uploadFormat = rhi::PixelDataFormat::RGBA8_UBYTE;
+        const void* pixels = nullptr;
+        bool ownsPixels = false;
+
+        DecodedImage() = default;
+        ~DecodedImage() { Reset(); }
+        DecodedImage(const DecodedImage&) = delete;
+        DecodedImage& operator=(const DecodedImage&) = delete;
+        DecodedImage(DecodedImage&& other) noexcept;
+        DecodedImage& operator=(DecodedImage&& other) noexcept;
+
+        bool IsValid() const { return pixels != nullptr && width > 0 && height > 0; }
+        void Reset();
+    };
+
     explicit Texture(const std::string& path);
     Texture(aiString texName, const std::string& directory, const std::string& typeName, const aiTexture* embedded = nullptr);
     Texture(rhi::TextureHandle handle, const std::string& type, aiString name = {})
@@ -34,6 +52,11 @@ public:
     aiString GetTexName() const { return mName; }
     const std::string& GetType() const { return mType; }
 
+    static void SetFlipVerticallyOnLoad(bool flip);
+    // Pure CPU decode (thread-safe as long as SetFlipVerticallyOnLoad is called on main thread beforehand).
+    static DecodedImage DecodeEmbeddedToMemory(const aiTexture& embedded);
+    // Must be called on the render/main thread (uploads to GPU and generates mipmaps).
+    static bool UploadDecoded2DRHI(rhi::TextureHandle& outTexture, const DecodedImage& decoded, const char* debugName = nullptr);
     static bool LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embedded, const char* debugName = nullptr);
     static bool Load2DRHI(
         rhi::TextureHandle& outTexture,

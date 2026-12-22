@@ -9,8 +9,15 @@
 #include <assimp/postprocess.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <stdexcept>
+#include <thread>
+#include <unordered_set>
 #include <utility>
+#include "renderer/SceneUniforms.h"
+#include "rhi/RHICommandList.h"
 #include "stb_image.h"
 
 Model Model::Cube()
@@ -196,10 +203,27 @@ Model Model::Terrain(const char* heightTexPath, float width, float depth, float 
     return model;
 }
 
-void Model::Draw(Shader& shader)
+void Model::DrawGeometry()
 {
     for (unsigned int i = 0; i < mMeshes.size(); i++)
-        mMeshes[i].Draw(shader);
+        mMeshes[i].Draw();
+}
+
+void Model::DrawPBR(rhi::RHICommandList& cmd, rhi::BufferHandle overrideMaterialUbo)
+{
+    for (unsigned int i = 0; i < mMeshes.size(); i++)
+        mMeshes[i].DrawPBR(cmd, overrideMaterialUbo);
+}
+
+void Model::DrawShadow(rhi::RHICommandList& cmd, const glm::mat4& modelMatrix)
+{
+    for (unsigned int i = 0; i < mMeshes.size(); i++) {
+        ShadowPushData push{};
+        push.model = modelMatrix;
+        push.isFloodGlass = mMeshes[i].IsFloodGlass() ? 1 : 0;
+        cmd.PushConstants(rhi::ShaderStage::Vertex, &push, sizeof(push));
+        mMeshes[i].Draw();
+    }
 }
 
 void Model::FlattenArea(const glm::vec2& center, float height, float radius, float transitionWidth)
@@ -212,6 +236,103 @@ void Model::FlattenArea(const glm::vec2& center, float height, float radius, flo
         minPosition = glm::min(minPosition, bounds.first);
         maxPosition = glm::max(maxPosition, bounds.second);
     }
+}
+
+void Model::preloadEmbeddedTextures(const aiScene* scene)
+{
+    if (!scene || scene->mNumMaterials == 0) return;
+
+    struct EmbeddedJob {
+        std::string name;
+        const aiTexture* texture = nullptr;
+    };
+
+    std::unordered_set<std::string> seenNames;
+    std::vector<EmbeddedJob> jobs;
+
+    constexpr aiTextureType kMaterialTypes[] = {
+        aiTextureType_BASE_COLOR,
+        aiTextureType_NORMALS,
+        aiTextureType_DIFFUSE_ROUGHNESS,
+        aiTextureType_AMBIENT_OCCLUSION,
+        aiTextureType_LIGHTMAP,
+        aiTextureType_EMISSIVE
+    };
+
+    for (unsigned int m = 0; m < scene->mNumMaterials; ++m) {
+        aiMaterial* mat = scene->mMaterials[m];
+        if (!mat) continue;
+        for (aiTextureType type : kMaterialTypes) {
+            if (mat->GetTextureCount(type) == 0) continue;
+            aiString name;
+            mat->GetTexture(type, 0, &name);
+            const char* cName = name.C_Str();
+            if (!cName || *cName == '\0') continue;
+            if (!seenNames.insert(cName).second) continue;
+            if (const aiTexture* embedded = scene->GetEmbeddedTexture(cName)) {
+                jobs.push_back({ cName, embedded });
+            }
+        }
+    }
+
+    if (jobs.empty()) return;
+
+    const auto decodeStart = std::chrono::steady_clock::now();
+
+    // Must be set once on main thread before spawning worker threads (stb_image global state)
+    Texture::SetFlipVerticallyOnLoad(false);
+
+    const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const std::size_t maxWorkers = std::clamp<std::size_t>(hwThreads == 0 ? 4u : hwThreads, 1u, 8u);
+    constexpr std::size_t kBatchSize = 16;
+
+    textures_loaded.reserve(textures_loaded.size() + jobs.size());
+
+    for (std::size_t batchBegin = 0; batchBegin < jobs.size(); batchBegin += kBatchSize) {
+        const std::size_t batchEnd = std::min(batchBegin + kBatchSize, jobs.size());
+        const std::size_t batchCount = batchEnd - batchBegin;
+        std::vector<Texture::DecodedImage> decodedBatch(batchCount);
+
+        const std::size_t workerCount = std::min(maxWorkers, batchCount);
+        if (workerCount <= 1) {
+            for (std::size_t i = 0; i < batchCount; ++i) {
+                decodedBatch[i] = Texture::DecodeEmbeddedToMemory(*jobs[batchBegin + i].texture);
+            }
+        } else {
+            std::atomic<std::size_t> nextIndex{ 0 };
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (std::size_t w = 0; w < workerCount; ++w) {
+                workers.emplace_back([&]() {
+                    while (true) {
+                        const std::size_t idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= batchCount) break;
+                        decodedBatch[idx] = Texture::DecodeEmbeddedToMemory(*jobs[batchBegin + idx].texture);
+                    }
+                });
+            }
+            for (auto& worker : workers) {
+                worker.join();
+            }
+        }
+
+        // Upload decoded RGBA pixels on the main (OpenGL) thread and immediately free CPU buffers
+        for (std::size_t i = 0; i < batchCount; ++i) {
+            const std::string& texName = jobs[batchBegin + i].name;
+            rhi::TextureHandle handle{};
+            if (Texture::UploadDecoded2DRHI(handle, decodedBatch[i], texName.c_str())) {
+                textures_loaded.emplace_back(handle, "embedded", aiString(texName));
+            } else {
+                LOG_ERROR("Failed to decode/upload embedded model texture '{}'", texName);
+            }
+            decodedBatch[i].Reset();
+        }
+    }
+
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - decodeStart
+    ).count();
+    LOG_INFO("Preloaded {} embedded textures in {:.1f} ms ({} threads)", jobs.size(), elapsedMs, maxWorkers);
 }
 
 std::vector<Texture> Model::loadMaterialTextures(aiMaterial* mat, const aiScene* scene, aiTextureType type, std::string typeName)
@@ -237,91 +358,91 @@ std::vector<Texture> Model::loadMaterialTextures(aiMaterial* mat, const aiScene*
 }
 
 
-Mesh Model::processMesh(aiMesh* mesh, const aiScene* scene)
+Mesh Model::processMesh(aiMesh* mesh, const aiScene* scene, const ModelLoadOptions& options)
 {
     std::vector<Vertex> vertices;
     std::vector<unsigned int> indices;
     std::vector<Texture> textures;
     PBRMaterial pbrMaterial;
 
-    if (mesh->mMaterialIndex >= 0) {
-        aiMaterial* material = scene->mMaterials[mesh->mMaterialIndex];
-        for (int t = 0; t < AI_TEXTURE_TYPE_MAX; t++) {
-            int count = material->GetTextureCount((aiTextureType)t);
-            if (count > 0) {
-                aiString path;
-                material->GetTexture((aiTextureType)t, 0, &path);
-                LOG_INFO("Consists texture type: {}: {}", t, path.C_Str());
-            }
-        }
-    }
+    vertices.reserve(mesh->mNumVertices);
+    indices.reserve(static_cast<std::size_t>(mesh->mNumFaces) * 3);
+
+    const bool hasNormals = (mesh->mNormals != nullptr);
+    const bool hasTexCoords = (mesh->mTextureCoords[0] != nullptr);
+    const bool hasTangents = options.computeTangents && (mesh->mTangents != nullptr);
+    const bool hasBitangents = hasTangents && (mesh->mBitangents != nullptr);
 
     // vao vertex processing
     for (unsigned int i = 0; i < mesh->mNumVertices; i++)
     {
         Vertex vertex{};
-
-        glm::vec3 vector;
-
-        // setting vertex position
-        vector.x = mesh->mVertices[i].x;
-        vector.y = mesh->mVertices[i].y;
-        vector.z = mesh->mVertices[i].z;
-
-        vertex.Position = vector;
+        vertex.Position = { mesh->mVertices[i].x, mesh->mVertices[i].y, mesh->mVertices[i].z };
 
         minPosition = glm::min(minPosition, vertex.Position);
         maxPosition = glm::max(maxPosition, vertex.Position);
 
-        // setting vertex normal
-        vector.x = mesh->mNormals[i].x;
-        vector.y = mesh->mNormals[i].y;
-        vector.z = mesh->mNormals[i].z;
-
-        vertex.Normal = vector;
-
-        // setting vertex texture coords
-        if (mesh->mTextureCoords[0])
-        {
-            glm::vec2 vec;
-            vec.x = mesh->mTextureCoords[0][i].x;
-            vec.y = mesh->mTextureCoords[0][i].y;
-            vertex.TexCoords = vec;
+        if (hasNormals) {
+            vertex.Normal = { mesh->mNormals[i].x, mesh->mNormals[i].y, mesh->mNormals[i].z };
+        } else {
+            vertex.Normal = glm::vec3(0.0f, 1.0f, 0.0f);
         }
-        else {
+
+        if (hasTexCoords) {
+            vertex.TexCoords = { mesh->mTextureCoords[0][i].x, mesh->mTextureCoords[0][i].y };
+        } else {
             vertex.TexCoords = glm::vec2(0.0f, 0.0f);
         }
 
-        if (mesh->mTangents) {
-            vertex.Tangent = { mesh->mTangents[i].x, mesh->mTangents[i].y, mesh->mTangents[i].z };
-            if (mesh->mBitangents) {
-                const glm::vec3 bitangent(mesh->mBitangents[i].x, mesh->mBitangents[i].y, mesh->mBitangents[i].z);
-                vertex.TangentSign = glm::dot(glm::cross(vertex.Normal, vertex.Tangent), bitangent) < 0.0f ? -1.0f : 1.0f;
+        if (options.computeTangents) {
+            if (hasTangents) {
+                vertex.Tangent = { mesh->mTangents[i].x, mesh->mTangents[i].y, mesh->mTangents[i].z };
+                if (hasBitangents) {
+                    const glm::vec3 bitangent(mesh->mBitangents[i].x, mesh->mBitangents[i].y, mesh->mBitangents[i].z);
+                    vertex.TangentSign = glm::dot(glm::cross(vertex.Normal, vertex.Tangent), bitangent) < 0.0f ? -1.0f : 1.0f;
+                }
+            } else {
+                const glm::vec3 reference = std::abs(vertex.Normal.y) < 0.999f
+                    ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+                vertex.Tangent = glm::normalize(glm::cross(reference, vertex.Normal));
             }
-        }
-        else {
-            const glm::vec3 reference = std::abs(vertex.Normal.y) < 0.999f
-                ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
-            vertex.Tangent = glm::normalize(glm::cross(reference, vertex.Normal));
+        } else {
+            vertex.Tangent = glm::vec3(1.0f, 0.0f, 0.0f);
+            vertex.TangentSign = 1.0f;
         }
 
-        // adding vertex
         vertices.push_back(vertex);
-
     }
 
     // ebo indices processing
     for (unsigned int i = 0; i < mesh->mNumFaces; i++)
     {
-        aiFace face = mesh->mFaces[i];
+        const aiFace& face = mesh->mFaces[i];
         for (unsigned int j = 0; j < face.mNumIndices; j++) {
             indices.push_back(face.mIndices[j]);
         }
-            
+    }
+
+    // Fallback smooth normal computation if mesh lacked normals and Assimp GenSmoothNormals was skipped
+    if (!hasNormals && indices.size() >= 3) {
+        std::vector<glm::vec3> accNormals(vertices.size(), glm::vec3(0.0f));
+        for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+            const unsigned int a = indices[i];
+            const unsigned int b = indices[i + 1];
+            const unsigned int c = indices[i + 2];
+            const glm::vec3 n = glm::cross(vertices[b].Position - vertices[a].Position, vertices[c].Position - vertices[a].Position);
+            accNormals[a] += n;
+            accNormals[b] += n;
+            accNormals[c] += n;
+        }
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            const float len2 = glm::dot(accNormals[i], accNormals[i]);
+            vertices[i].Normal = (len2 > 1e-12f) ? (accNormals[i] * glm::inversesqrt(len2)) : glm::vec3(0.0f, 1.0f, 0.0f);
+        }
     }
 
     // material processing
-    if (mesh->mMaterialIndex >= 0)
+    if (options.loadMaterials && mesh->mMaterialIndex >= 0)
     {
         aiMaterial* material = scene->mMaterials[mesh->mMaterialIndex];
 
@@ -358,41 +479,59 @@ Mesh Model::processMesh(aiMesh* mesh, const aiScene* scene)
         std::vector<Texture> emissiveMap = loadMaterialTextures(material, scene, aiTextureType_EMISSIVE, "emissive");
         textures.insert(textures.end(), emissiveMap.begin(), emissiveMap.end());
     }
-    //return Mesh(vertices, indices, textures);
     return Mesh(vertices, indices, std::move(textures), pbrMaterial);
 }
 
-void Model::processNode(aiNode* node, const aiScene* scene)
+void Model::processNode(aiNode* node, const aiScene* scene, const ModelLoadOptions& options)
 {
     for (unsigned int i = 0; i < node->mNumMeshes; i++)
     {
         aiMesh* mesh = scene->mMeshes[node->mMeshes[i]];
-        Mesh processed_mesh = processMesh(mesh, scene);
-        processed_mesh.FillMissingTextures();
+        Mesh processed_mesh = processMesh(mesh, scene, options);
+        if (options.loadMaterials) {
+            processed_mesh.FillMissingTextures();
+        }
         this->mMeshes.push_back(std::move(processed_mesh));
     }
 
     for (unsigned int i = 0; i < node->mNumChildren; i++)
     {
-        processNode(node->mChildren[i], scene);
+        processNode(node->mChildren[i], scene, options);
     }
 }
 
-Model::Model(const char* modelPath)
+Model::Model(const char* modelPath, const ModelLoadOptions& options)
 {
+    const auto loadStart = std::chrono::steady_clock::now();
     const std::string path = modelPath;
     Assimp::Importer import;
-    const aiScene* scene = import.ReadFile(path, aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenSmoothNormals | aiProcess_CalcTangentSpace | aiProcess_PreTransformVertices);
+
+    unsigned int importFlags = aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_PreTransformVertices;
+    if (options.generateSmoothNormals) importFlags |= aiProcess_GenSmoothNormals;
+    if (options.computeTangents)       importFlags |= aiProcess_CalcTangentSpace;
+
+    const aiScene* scene = import.ReadFile(path, importFlags);
 
     if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
     {
         LOG_ERROR(import.GetErrorString());
         return;
     }
-    else {
-        LOG_INFO("Model loaded: {}, meshes: {}", path, scene->mNumMeshes);
-    }
+
+    const double assimpMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - loadStart
+    ).count();
     directory = path.substr(0, path.find_last_of('/'));
 
-    processNode(scene->mRootNode, scene);
+    if (options.loadMaterials) {
+        preloadEmbeddedTextures(scene);
+    }
+
+    mMeshes.reserve(scene->mNumMeshes);
+    processNode(scene->mRootNode, scene, options);
+
+    const double totalMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - loadStart
+    ).count();
+    LOG_INFO("Model loaded: {}, meshes: {} (assimp {:.1f} ms, total {:.1f} ms)", path, scene->mNumMeshes, assimpMs, totalMs);
 }

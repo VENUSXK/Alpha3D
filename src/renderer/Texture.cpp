@@ -73,17 +73,55 @@ Texture::Texture(aiString texName, const std::string& directory, const std::stri
     this->mName = texName.C_Str();
 }
 
-bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embedded, const char* debugName) {
-    int width = static_cast<int>(embedded.mWidth);
-    int height = static_cast<int>(embedded.mHeight);
-    int channels = 0;
-    unsigned char* decoded = nullptr;
-    const void* pixels = embedded.pcData;
-    rhi::PixelDataFormat uploadFormat = rhi::PixelDataFormat::BGRA8_UBYTE;
+Texture::DecodedImage::DecodedImage(DecodedImage&& other) noexcept
+    : width(other.width)
+    , height(other.height)
+    , uploadFormat(other.uploadFormat)
+    , pixels(other.pixels)
+    , ownsPixels(other.ownsPixels) {
+    other.width = 0;
+    other.height = 0;
+    other.pixels = nullptr;
+    other.ownsPixels = false;
+}
 
+Texture::DecodedImage& Texture::DecodedImage::operator=(DecodedImage&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        width = other.width;
+        height = other.height;
+        uploadFormat = other.uploadFormat;
+        pixels = other.pixels;
+        ownsPixels = other.ownsPixels;
+        other.width = 0;
+        other.height = 0;
+        other.pixels = nullptr;
+        other.ownsPixels = false;
+    }
+    return *this;
+}
+
+void Texture::DecodedImage::Reset() {
+    if (ownsPixels && pixels) {
+        stbi_image_free(const_cast<void*>(pixels));
+    }
+    width = 0;
+    height = 0;
+    pixels = nullptr;
+    ownsPixels = false;
+}
+
+void Texture::SetFlipVerticallyOnLoad(bool flip) {
+    stbi_set_flip_vertically_on_load(flip ? 1 : 0);
+}
+
+Texture::DecodedImage Texture::DecodeEmbeddedToMemory(const aiTexture& embedded) {
+    DecodedImage result{};
     if (embedded.mHeight == 0) {
-        stbi_set_flip_vertically_on_load(false);
-        decoded = stbi_load_from_memory(
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        unsigned char* decoded = stbi_load_from_memory(
             reinterpret_cast<const stbi_uc*>(embedded.pcData),
             static_cast<int>(embedded.mWidth),
             &width,
@@ -93,11 +131,25 @@ bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embe
         );
         if (!decoded || width <= 0 || height <= 0) {
             stbi_image_free(decoded);
-            return false;
+            return result;
         }
-        pixels = decoded;
-        uploadFormat = rhi::PixelDataFormat::RGBA8_UBYTE;
+        result.width = width;
+        result.height = height;
+        result.uploadFormat = rhi::PixelDataFormat::RGBA8_UBYTE;
+        result.pixels = decoded;
+        result.ownsPixels = true;
+    } else {
+        result.width = static_cast<int>(embedded.mWidth);
+        result.height = static_cast<int>(embedded.mHeight);
+        result.uploadFormat = rhi::PixelDataFormat::BGRA8_UBYTE;
+        result.pixels = embedded.pcData;
+        result.ownsPixels = false;
     }
+    return result;
+}
+
+bool Texture::UploadDecoded2DRHI(rhi::TextureHandle& outTexture, const DecodedImage& decoded, const char* debugName) {
+    if (!decoded.IsValid()) return false;
 
     rhi::RHIDevice& device = rhi::GetDevice();
     if (outTexture) {
@@ -109,8 +161,8 @@ bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embe
     rhi::TextureDesc desc{};
     desc.type = rhi::TextureType::Tex2D;
     desc.format = rhi::Format::RGBA8_UNORM;
-    desc.width = static_cast<uint32_t>(width);
-    desc.height = static_cast<uint32_t>(height);
+    desc.width = static_cast<uint32_t>(decoded.width);
+    desc.height = static_cast<uint32_t>(decoded.height);
     desc.mipLevels = 0; // Full mipmap pyramid
     desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst | rhi::TextureUsage::TransferSrc;
     desc.defaultSampler.minFilter = rhi::FilterMode::Linear;
@@ -125,15 +177,20 @@ bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embe
         outTexture,
         0,
         0, 0, 0,
-        static_cast<uint32_t>(width),
-        static_cast<uint32_t>(height),
+        static_cast<uint32_t>(decoded.width),
+        static_cast<uint32_t>(decoded.height),
         1,
-        uploadFormat,
-        pixels
+        decoded.uploadFormat,
+        decoded.pixels
     );
     device.GenerateMipmaps(outTexture);
-    stbi_image_free(decoded);
     return true;
+}
+
+bool Texture::LoadEmbedded(rhi::TextureHandle& outTexture, const aiTexture& embedded, const char* debugName) {
+    SetFlipVerticallyOnLoad(false);
+    DecodedImage decoded = DecodeEmbeddedToMemory(embedded);
+    return UploadDecoded2DRHI(outTexture, decoded, debugName);
 }
 
 Texture::Texture(const std::string& path) {
