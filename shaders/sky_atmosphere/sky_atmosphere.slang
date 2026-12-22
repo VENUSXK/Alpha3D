@@ -42,7 +42,11 @@ struct SkyAtmosphereUBO {
     int useVolumeShadow;
     float sunDiskAngularRadius;
     float sunDiskIntensity;
-    float sunHaloIntensity;
+    float coronaStrength;
+    float multiScatteringFactor;
+    int useMultiScatteringLUT;
+    int _skyPad0;
+    int _skyPad1;
 };
 
 struct SkyPushData {
@@ -59,6 +63,7 @@ A3_TEX(0) Sampler2D transmittanceLUT;
 A3_TEX(1) Sampler2D skyViewLUT;
 A3_TEX(2) Sampler2DShadow shadowMap;
 A3_TEX(3) Sampler2DArray cloudShadowMap;
+A3_TEX(4) Sampler2D multiScatteringLUT;
 
 struct SingleScatteringResult {
     float3 scatteredLight;
@@ -209,7 +214,23 @@ float3 transmittance(float viewRadius, float viewZenithCos, int sampleCount) {
 
 float3 SampleTransmittanceLUT(float radius, float zenithCos) {
     float2 uv = transmittanceParamsToUv(radius, zenithCos);
-    return transmittanceLUT.Sample(uv).rgb;
+    return transmittanceLUT.SampleLevel(uv, 0.0).rgb;
+}
+
+float3 SampleMultiScatteringLUT(float radius, float sunZenithCos) {
+    float u = clamp(sunZenithCos * 0.5 + 0.5, 0.0, 1.0);
+    float v = clamp((radius - g_sky.planetRadius) / max(g_sky.atmosphereRadius - g_sky.planetRadius, 1.0), 0.0, 1.0);
+    float2 uv = float2(fromUnitToSubUvs(u, 32.0), fromUnitToSubUvs(v, 32.0));
+    return multiScatteringLUT.SampleLevel(uv, 0.0).rgb;
+}
+
+float CornetteShanksMiePhase(float mu, float g) {
+    const float PI = 3.14159265359;
+    float g2 = g * g;
+    float oneMinusG = 1.0 - g;
+    float denom = oneMinusG * oneMinusG + 2.0 * g * max(1.0 - mu, 0.0);
+    return 3.0 * (1.0 - g2) * (1.0 + mu * mu) /
+        (8.0 * PI * (2.0 + g2) * pow(max(denom, 1e-6), 1.5));
 }
 
 SingleScatteringResult integrateAtmosphereScattering(
@@ -228,14 +249,18 @@ SingleScatteringResult integrateAtmosphereScattering(
     if (atmosphereHit.x > atmosphereHit.y) return result;
 
     float viewHeight = length(rayOrigin);
-    if (g_push.mode == 0 && g_sky.useSkyViewLUT != 0 && g_sky.useVolumeShadow == 0 && viewHeight < g_sky.atmosphereRadius && maxDistance >= 1e20) {
+    bool isPrimarySun = (dot(sourceDir, normalize(g_sky.lightDirection)) > 0.999);
+    if (isPrimarySun && g_push.mode == 0 && g_sky.useSkyViewLUT != 0 && g_sky.useVolumeShadow == 0 && viewHeight < g_sky.atmosphereRadius && maxDistance >= 1e20) {
         float3 upVector = normalize(rayOrigin);
         float viewZenithCosAngle = dot(rayDirection, upVector);
-        float3 sideVector = normalize(cross(upVector, rayDirection));
+        float3 sideVector = cross(upVector, rayDirection);
+        float sideLen = length(sideVector);
+        sideVector = (sideLen > 1e-6) ? (sideVector / sideLen) : float3(1.0, 0.0, 0.0);
         float3 forwardVector = normalize(cross(sideVector, upVector));
 
         float2 lightOnPlane = float2(dot(g_sky.lightDirection, forwardVector), dot(g_sky.lightDirection, sideVector));
-        lightOnPlane = normalize(lightOnPlane);
+        float planeLen = length(lightOnPlane);
+        lightOnPlane = (planeLen > 1e-6) ? (lightOnPlane / planeLen) : float2(1.0, 0.0);
         float lightViewCosAngle = lightOnPlane.x;
 
         float2 skyViewUV = skyViewLutParamsToUv(viewZenithCosAngle, lightViewCosAngle, viewHeight, false);
@@ -251,19 +276,36 @@ SingleScatteringResult integrateAtmosphereScattering(
     if (rayStart >= rayEnd) return result;
 
     int viewSampleCount = max(g_push.mode == 3 ? g_sky.aerialPerspectiveSteps : g_sky.primarySteps, 1);
+    if (!isPrimarySun && g_push.mode == 0) {
+        viewSampleCount = min(viewSampleCount, 16);
+    }
     int lightSampleCount = max(g_sky.lightSteps, 1);
 
     float3 opticalDepth = float3(0.0);
     float3 totalRayleigh = float3(0.0);
     float3 totalMie = float3(0.0);
+    float3 totalMultiScatter = float3(0.0);
 
     const float PI = 3.14159265359;
     float mu = dot(rayDirection, sourceDir);
     float mu2 = mu * mu;
-    float g2 = g_sky.mieG * g_sky.mieG;
+    float coronaMix = clamp(g_sky.coronaStrength, 0.0, 0.5);
 
     float rayleighPhase = 3.0 * (1.0 + mu2) / (16.0 * PI);
-    float miePhase = 3.0 * (1.0 - g2) * (1.0 + mu2) / (8.0 * PI * (2.0 + g2) * pow(max(1.0 + g2 - 2.0 * g_sky.mieG * mu, 1e-4), 1.5));
+    float primaryMiePhase = CornetteShanksMiePhase(mu, clamp(g_sky.mieG, 0.0, 0.95));
+    // Never bake the ultra-sharp g2=0.985 diffraction lobe into low-res LUTs:
+    // - mode 2 (SkyViewLUT 192x108): store (1 - coronaMix) * primaryMiePhase; full-res SingleScattering adds the analytic g2=0.985 lobe.
+    // - mode 3 (AerialPerspective3D 32x32x32): use smooth primary Mie lobe only (capped at g<=0.8) so a single 32x32 frustum texel never creates a glowing screen-aspect rectangle over clouds/terrain.
+    float miePhase;
+    if (g_push.mode == 2) {
+        miePhase = primaryMiePhase * (1.0 - coronaMix);
+    } else if (g_push.mode == 3) {
+        miePhase = CornetteShanksMiePhase(mu, clamp(g_sky.mieG, 0.0, 0.8));
+    } else {
+        miePhase = lerp(primaryMiePhase, CornetteShanksMiePhase(mu, 0.985), coronaMix);
+    }
+
+    bool useMS = (g_sky.useMultiScatteringLUT != 0 && g_sky.multiScatteringFactor > 0.0 && g_push.mode != 4);
 
     for (int i = 0; i < viewSampleCount; ++i) {
         float segmentStart = float(i) / float(viewSampleCount);
@@ -292,10 +334,16 @@ SingleScatteringResult integrateAtmosphereScattering(
         float3 attenuation = viewTransmittance * lightTransmittance * sunVisibility;
         totalRayleigh += localDensity.x * attenuation;
         totalMie += localDensity.y * attenuation;
+
+        if (useMS) {
+            float3 ms = SampleMultiScatteringLUT(radius, zenithCos) * g_sky.multiScatteringFactor;
+            float3 sigmaS = g_sky.rayleighBeta * localDensity.x + g_sky.mieBeta * localDensity.y;
+            totalMultiScatter += viewTransmittance * ms * sigmaS;
+        }
     }
 
     result.transmittance = exp(-Extinction(opticalDepth));
-    result.scatteredLight = (rayleighPhase * g_sky.rayleighBeta * totalRayleigh + miePhase * g_sky.mieBeta * totalMie) * sourceColor * sourceIntensity;
+    result.scatteredLight = (rayleighPhase * g_sky.rayleighBeta * totalRayleigh + miePhase * g_sky.mieBeta * totalMie + totalMultiScatter) * sourceColor * sourceIntensity;
     return result;
 }
 
@@ -325,30 +373,16 @@ float4 SingleScattering(float2 screenUV) {
                       + max(dot(normal, moonDir), 0.0) * (hasMoon ? 0.15 : 0.0);
         sceneColor = float3(0.008, 0.012, 0.006) * (0.04 + 0.25 * diffuse);
     } else {
-        if (hasSun) {
-            float sunCos = clamp(dot(viewDirection, sunDirection), -1.0, 1.0);
-            if (g_push.isIBLBake != 0) {
-                if (sunCos > 0.9997) {
-                    sceneColor += g_sky.lightColor * 3.0;
-                }
-            } else {
-                float sunAngle = acos(sunCos);
-                float diskRadius = max(g_sky.sunDiskAngularRadius, 0.002);
-                float edgeWidth = max(diskRadius * 0.14, 0.0008);
-                float diskMask = 1.0 - smoothstep(diskRadius - edgeWidth, diskRadius + edgeWidth, sunAngle);
-                if (diskMask > 0.0) {
-                    float r = clamp(sunAngle / diskRadius, 0.0, 1.0);
-                    float muLimb = sqrt(max(1.0 - r * r, 0.0));
-                    float limbDarkening = 0.45 + 0.55 * pow(muLimb, 0.45);
-                    sceneColor += g_sky.lightColor * (diskMask * limbDarkening * g_sky.sunDiskIntensity);
-                }
-                if (g_sky.sunHaloIntensity > 0.0) {
-                    float angularRatio = sunAngle / diskRadius;
-                    float innerCorona = exp(-angularRatio * 1.6) * 0.65;
-                    float outerAureole = 1.0 / (1.0 + angularRatio * angularRatio * 0.35);
-                    float haloFalloff = smoothstep(0.65, 1.0, sunCos);
-                    sceneColor += g_sky.lightColor * (g_sky.sunHaloIntensity * (innerCorona + outerAureole * 0.35) * haloFalloff * 2.5);
-                }
+        if (hasSun && g_push.isIBLBake == 0 && g_sky.sunDiskIntensity > 0.0) {
+            // UE5 GetLightDiskLuminance: real 0.27 deg half-angle sun disk with 1-px fwidth AA,
+            // outer-space unattenuated baseColor, attenuated ONCE by viewTransmittance below.
+            // Use chord length instead of acos(dot) to avoid float32 precision loss near cos(0.27 deg) = 0.999989.
+            float sunAngle = 2.0 * asin(clamp(0.5 * length(viewDirection - sunDirection), 0.0, 1.0));
+            float halfAngle = max(g_sky.sunDiskAngularRadius, 0.001);
+            float aaWidth = max(fwidth(sunAngle), 0.00025);
+            float diskMask = 1.0 - smoothstep(halfAngle - aaWidth, halfAngle + aaWidth, sunAngle);
+            if (diskMask > 0.0) {
+                sceneColor += g_sky.lightColor * (diskMask * g_sky.sunDiskIntensity);
             }
         }
         if (hasMoon) {
@@ -370,6 +404,19 @@ float4 SingleScattering(float2 screenUV) {
         scatteredLight += sunRes.scatteredLight;
         viewTransmittance = sunRes.transmittance;
         hasTransmittance = true;
+
+        // Full-resolution analytic Dual-Lobe Mie forward diffraction corona (g2 = 0.985)
+        // when sampling SkyViewLUT (avoids 192x108 LUT aliasing while remaining strictly physical & O(1))
+        float coronaMix = clamp(g_sky.coronaStrength, 0.0, 0.5);
+        if (g_sky.useMie != 0 && g_sky.useSkyViewLUT != 0 && g_sky.useVolumeShadow == 0 && coronaMix > 0.0 && planetHit.y <= 0.0 && g_push.isIBLBake == 0) {
+            float muSun = clamp(dot(viewDirection, sunDirection), -1.0, 1.0);
+            float viewZenithCos = clamp(dot(viewDirection, normalize(atmosphereCamera)), 0.0, 1.0);
+            float airmass = min(1.0 / max(viewZenithCos, 0.05), 16.0);
+            float viewAlt = max(length(atmosphereCamera) - g_sky.planetRadius, 0.0);
+            float mieOpticalDepth = exp(-viewAlt / max(g_sky.mieHeight, 1.0)) * g_sky.mieHeight * airmass;
+            float sharpMiePhase = CornetteShanksMiePhase(muSun, 0.985);
+            scatteredLight += (coronaMix * sharpMiePhase) * g_sky.mieBeta * mieOpticalDepth * viewTransmittance * g_sky.lightColor * g_sky.lightIntensity;
+        }
     }
     if (hasMoon) {
         SingleScatteringResult moonRes = integrateAtmosphereScattering(atmosphereCamera, viewDirection, sceneDepth, moonDir, g_sky.moonColor, g_sky.moonIntensity);
@@ -452,9 +499,97 @@ float4 computeAerialPerspectiveVolume(float2 screenUV) {
     return float4(scattered, clamp(1.0 - transmittanceAvg, 0.0, 1.0));
 }
 
+float4 computeMultiScatteringLUT(float2 screenUV) {
+    // Hillaire (EGSR 2020) 32x32 Multi-Scattering LUT:
+    // Integrates isotropic 2nd-order scattering & transfer factor over 64 uniform Fibonacci sphere directions
+    // and sums the infinite-order geometric series Psi_ms = L_2nd / (1 - f_ms).
+    const float PI = 3.14159265359;
+    const float GOLDEN_ANGLE = 2.399963229728653;
+    const float ISOTROPIC_PHASE = 1.0 / (4.0 * PI);
+    const int NUM_DIRECTIONS = 64;
+    const int NUM_STEPS = 20;
+    const float3 GROUND_ALBEDO = float3(0.3, 0.3, 0.3);
+
+    float u = fromSubUvsToUnit(screenUV.x, 32.0);
+    float v = fromSubUvsToUnit(screenUV.y, 32.0);
+    float sunZenithCos = u * 2.0 - 1.0;
+    float sunZenithSin = sqrt(max(1.0 - sunZenithCos * sunZenithCos, 0.0));
+    float3 sunDir = float3(sunZenithSin, sunZenithCos, 0.0);
+
+    float viewRadius = g_sky.planetRadius + clamp(v, 0.0, 1.0) * (g_sky.atmosphereRadius - g_sky.planetRadius);
+    viewRadius = clamp(viewRadius, g_sky.planetRadius + 1.0, g_sky.atmosphereRadius - 1.0);
+    float3 rayOrigin = float3(0.0, viewRadius, 0.0);
+
+    float3 lumSum = float3(0.0);
+    float3 fmsSum = float3(0.0);
+
+    for (int d = 0; d < NUM_DIRECTIONS; ++d) {
+        float z = 1.0 - 2.0 * (float(d) + 0.5) / float(NUM_DIRECTIONS);
+        float rXY = sqrt(max(1.0 - z * z, 0.0));
+        float phi = float(d) * GOLDEN_ANGLE;
+        float3 rayDir = float3(rXY * cos(phi), z, rXY * sin(phi));
+
+        float2 atmoHit = RaySphereIntersect(rayOrigin, rayDir, g_sky.atmosphereRadius);
+        if (atmoHit.y <= 0.0) continue;
+        float2 planetHit = RaySphereIntersect(rayOrigin, rayDir, g_sky.planetRadius);
+        bool hitsGround = (planetHit.y > 0.0 && planetHit.x >= 0.0);
+        float tMax = hitsGround ? planetHit.x : atmoHit.y;
+        float dt = tMax / float(NUM_STEPS);
+
+        float3 throughput = float3(1.0);
+        float3 rayLum = float3(0.0);
+        float3 rayFms = float3(0.0);
+
+        for (int s = 0; s < NUM_STEPS; ++s) {
+            float t = (float(s) + 0.5) * dt;
+            float3 samplePos = rayOrigin + rayDir * t;
+            float r = length(samplePos);
+            float3 density = AtmosphereDensity(max(r - g_sky.planetRadius, 0.0));
+            float3 sigmaS = g_sky.rayleighBeta * density.x + g_sky.mieBeta * density.y;
+            float3 sigmaT = Extinction(density);
+            float3 stepTrans = exp(-sigmaT * dt);
+            float3 sInt = (float3(1.0) - stepTrans) / max(sigmaT, float3(1e-7));
+
+            rayFms += throughput * sigmaS * sInt;
+
+            float2 sunGroundHit = RaySphereIntersect(samplePos, sunDir, g_sky.planetRadius);
+            if (sunGroundHit.y <= 0.0) {
+                float sampleSunCos = dot(samplePos / r, sunDir);
+                float3 sunTrans = SampleTransmittanceLUT(r, sampleSunCos);
+                rayLum += throughput * (sigmaS * ISOTROPIC_PHASE * sunTrans) * sInt;
+            }
+            throughput *= stepTrans;
+        }
+
+        if (hitsGround) {
+            float3 hitPos = rayOrigin + rayDir * tMax;
+            float3 groundN = normalize(hitPos);
+            float nDotL = max(dot(groundN, sunDir), 0.0);
+            if (nDotL > 0.0) {
+                float3 groundTrans = SampleTransmittanceLUT(g_sky.planetRadius + 1.0, nDotL);
+                rayLum += throughput * (GROUND_ALBEDO / PI) * nDotL * groundTrans;
+            }
+        }
+
+        lumSum += rayLum;
+        fmsSum += rayFms;
+    }
+
+    float invN = 1.0 / float(NUM_DIRECTIONS);
+    float3 lumAvg = lumSum * invN;
+    float3 fmsAvg = fmsSum * invN;
+    float3 psiMs = lumAvg / max(float3(1.0) - fmsAvg, float3(0.05));
+    return float4(max(psiMs, float3(0.0)), 1.0);
+}
+
 [shader("vertex")]
 FullscreenVSOutput vertexMain(uint vertexID : SV_VertexID) {
-    return EvalFullscreenTriangle(vertexID);
+    FullscreenVSOutput o = EvalFullscreenTriangle(vertexID);
+    // Place sky draw at NDC far plane (z = 1.0) so hardware Early-Z skips pixels occluded by opaque geometry
+    if (g_push.mode == 0 && g_push.isIBLBake == 0) {
+        o.svPosition.z = 1.0;
+    }
+    return o;
 }
 
 [shader("fragment")]
@@ -464,6 +599,7 @@ float4 fragmentMain(FullscreenVSOutput input) : SV_Target0 {
         case 1:  return computeTransmittanceLUT(input.screenUV);
         case 2:  return computeSkyViewLUT(input.screenUV);
         case 3:  return computeAerialPerspectiveVolume(input.screenUV);
+        case 4:  return computeMultiScatteringLUT(input.screenUV);
         default: return float4(0.0, 0.0, 0.0, 1.0);
     }
 }

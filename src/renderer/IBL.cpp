@@ -521,6 +521,7 @@ void IBL::AddSkyAtmosphereTablePass(
     const SunLight& referenceSun,
     Camera& camera,
     rg::RGTextureHandle rgTransmittanceLUT,
+    rg::RGTextureHandle rgMultiScatteringLUT,
     rg::RGTextureHandle rgSkyViewLUT,
     rg::RGTextureHandle& outSkyIrradianceArray,
     rg::RGTextureHandle& outSkyPrefilterArray
@@ -572,6 +573,7 @@ void IBL::AddSkyAtmosphereTablePass(
         "One-time/Sky Atmosphere IBL Table",
         [&](rg::RenderGraphBuilder& builder) {
             if (rgTransmittanceLUT.IsValid()) builder.Write(rgTransmittanceLUT);
+            if (rgMultiScatteringLUT.IsValid()) builder.Write(rgMultiScatteringLUT);
             if (rgSkyViewLUT.IsValid()) builder.Write(rgSkyViewLUT);
             builder.Write(irrHandle);
             builder.Write(prefHandle);

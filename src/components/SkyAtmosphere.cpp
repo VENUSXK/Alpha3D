@@ -63,11 +63,15 @@ struct alignas(16) SkyAtmosphereUBO {
     int32_t useSkyViewLUT = 1;
     int32_t enableMoon = 0;
     int32_t useVolumeShadow = 0;
-    float sunDiskAngularRadius = 0.014835f;
-    float sunDiskIntensity = 60.0f;
-    float sunHaloIntensity = 0.35f;
+    float sunDiskAngularRadius = 0.0047124f; // 0.27 deg half-angle (UE5 physical default)
+    float sunDiskIntensity = 120.0f;
+    float coronaStrength = 0.15f;
+    float multiScatteringFactor = 1.0f;
+    int32_t useMultiScatteringLUT = 1;
+    int32_t _skyPad0 = 0;
+    int32_t _skyPad1 = 0;
 };
-static_assert(sizeof(SkyAtmosphereUBO) == 544, "SkyAtmosphereUBO must match Slang std140 layout");
+static_assert(sizeof(SkyAtmosphereUBO) == 560, "SkyAtmosphereUBO must match Slang std140 layout");
 
 struct alignas(16) SkyPushData {
     int32_t mode = 0;
@@ -111,9 +115,11 @@ SkyAtmosphereUBO BuildBaseSkyUBO(const SkyAtmosphereParams& parameters, const Su
     ubo.useSkyViewLUT = parameters.useSkyViewLUT ? 1 : 0;
     ubo.enableMoon = sunLight.enableMoon ? 1 : 0;
     ubo.useVolumeShadow = 0;
-    ubo.sunDiskAngularRadius = glm::radians(std::max(sunLight.diskAngularRadiusDeg, 0.1f));
+    ubo.sunDiskAngularRadius = glm::radians(std::max(sunLight.diskAngularRadiusDeg, 0.05f));
     ubo.sunDiskIntensity = std::max(sunLight.diskIntensity, 0.0f);
-    ubo.sunHaloIntensity = std::max(sunLight.haloIntensity, 0.0f);
+    ubo.coronaStrength = glm::clamp(parameters.coronaStrength, 0.0f, 0.5f);
+    ubo.multiScatteringFactor = std::max(parameters.multiScatteringFactor, 0.0f);
+    ubo.useMultiScatteringLUT = parameters.useMultiScatteringLUT ? 1 : 0;
     return ubo;
 }
 
@@ -203,13 +209,16 @@ void SkyAtmosphere::Load(Window&, const SunLight& sunLight) {
     EnsureResourcesInitialized();
 
     luts.clear();
-    luts.reserve(2);
+    luts.reserve(3);
     luts.emplace_back("transmittance_lut.png", 256, 64);
+    luts.emplace_back("multi_scattering_lut.png", 32, 32);
     luts.emplace_back("sky_view_lut.png", 192, 108);
     for (LUT& lut : luts) lut.Allocate();
 
     RenderTransmittanceLUT(sunLight);
     SaveTransmittanceLUT("transmittance_lut.png");
+    RenderMultiScatteringLUT(sunLight);
+    SaveMultiScatteringLUT("multi_scattering_lut.png");
     RenderSkyViewLUT(sunLight);
     SaveSkyViewLUT("sky_view_lut.png");
     parametersDirty = false;
@@ -222,6 +231,7 @@ void SkyAtmosphere::RefreshLUTsIfDirty(const SunLight& sunLight) {
     if (parametersDirty) {
         RenderTransmittanceLUT(sunLight);
         if (LUT* transLut = GetLUT("transmittance_lut.png")) transLut->InvalidateCpuCache();
+        RenderMultiScatteringLUT(sunLight);
     }
     RenderSkyViewLUT(sunLight);
     parametersDirty = false;
@@ -231,17 +241,23 @@ void SkyAtmosphere::RefreshLUTsIfDirty(const SunLight& sunLight) {
 void SkyAtmosphere::ImportLUTs(
     rg::RenderGraph& graph,
     rg::RGTextureHandle& outTransmittanceLUT,
+    rg::RGTextureHandle& outMultiScatteringLUT,
     rg::RGTextureHandle& outSkyViewLUT
 ) {
     EnsureResourcesInitialized();
     LUT* transLut = GetLUT("transmittance_lut.png");
+    LUT* msLut = GetLUT("multi_scattering_lut.png");
     LUT* skyLut = GetLUT("sky_view_lut.png");
-    if (!transLut || !skyLut) return;
+    if (!transLut || !msLut || !skyLut) return;
     transLut->Allocate();
+    msLut->Allocate();
     skyLut->Allocate();
 
     if (!outTransmittanceLUT.IsValid()) {
         outTransmittanceLUT = graph.ImportTexture("TransmittanceLUT", transLut->GetTextureHandle(), MakeLUTDesc(*transLut));
+    }
+    if (!outMultiScatteringLUT.IsValid()) {
+        outMultiScatteringLUT = graph.ImportTexture("MultiScatteringLUT", msLut->GetTextureHandle(), MakeLUTDesc(*msLut));
     }
     if (!outSkyViewLUT.IsValid()) {
         outSkyViewLUT = graph.ImportTexture("SkyViewLUT", skyLut->GetTextureHandle(), MakeLUTDesc(*skyLut));
@@ -254,18 +270,21 @@ void SkyAtmosphere::AddLUTPasses(
     float observerAltitude,
     bool forceRefresh,
     rg::RGTextureHandle& outTransmittanceLUT,
+    rg::RGTextureHandle& outMultiScatteringLUT,
     rg::RGTextureHandle& outSkyViewLUT
 ) {
-    ImportLUTs(graph, outTransmittanceLUT, outSkyViewLUT);
+    ImportLUTs(graph, outTransmittanceLUT, outMultiScatteringLUT, outSkyViewLUT);
     LUT* transLut = GetLUT("transmittance_lut.png");
+    LUT* msLut = GetLUT("multi_scattering_lut.png");
     LUT* skyLut = GetLUT("sky_view_lut.png");
-    if (!transLut || !skyLut) return;
+    if (!transLut || !msLut || !skyLut) return;
 
     const bool rebuildTransmittance = parametersDirty || forceRefresh;
     const bool rebuildSkyView = rebuildTransmittance || skyViewDirty;
 
     if (rebuildTransmittance) {
         graph.ExportTexture(outTransmittanceLUT);
+        graph.ExportTexture(outMultiScatteringLUT);
 
         graph.AddPass(
             "SkyAtmosphere/TransmittanceLUT",
@@ -288,11 +307,12 @@ void SkyAtmosphere::AddLUTPasses(
                 rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
                 cmd.BindShader(m_skyShader);
                 cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
-                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
                 cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, m_dummyLut2D);
                 cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
                 cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
                 cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+                cmd.BindTexture(ShaderBindings::SkyPass::kMultiScatteringLUT, m_dummyLut2D);
                 cmd.Draw(3);
 
                 sunLight.UpdateColorFromTransmittanceLUT(
@@ -304,19 +324,54 @@ void SkyAtmosphere::AddLUTPasses(
                 this->parametersDirty = false;
             }
         );
+
+        const rg::RGTextureHandle transHandleForMS = outTransmittanceLUT;
+        graph.AddPass(
+            "SkyAtmosphere/MultiScatteringLUT",
+            [&](rg::RenderGraphBuilder& builder) {
+                builder.Read(transHandleForMS);
+                builder.SetColorTarget(outMultiScatteringLUT, rhi::LoadOp::DontCare);
+            },
+            [this, &sunLight, transHandleForMS](const rg::RenderGraphContext& ctx) {
+                rhi::RHICommandList& cmd = ctx.GetCommandList();
+                cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+                cmd.SetBlendState({ false });
+                cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+                cmd.SetColorWriteMask({ true, true, true, true });
+                cmd.SetScissor(false);
+                cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+                cmd.BindVertexBuffer(0, {});
+
+                const SkyAtmosphereUBO ubo = BuildBaseSkyUBO(parameters, sunLight);
+                const SkyPushData push{ /*mode=*/4, /*sliceId=*/0, /*outputLinear=*/1, 0 };
+
+                rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
+                cmd.BindShader(m_skyShader);
+                cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
+                cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, ctx.GetTexture(transHandleForMS));
+                cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
+                cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
+                cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+                cmd.BindTexture(ShaderBindings::SkyPass::kMultiScatteringLUT, m_dummyLut2D);
+                cmd.Draw(3);
+            }
+        );
     }
 
     if (rebuildSkyView) {
         graph.ExportTexture(outSkyViewLUT);
 
         const rg::RGTextureHandle transHandle = outTransmittanceLUT;
+        const rg::RGTextureHandle msHandle = outMultiScatteringLUT;
         graph.AddPass(
             "SkyAtmosphere/SkyViewLUT",
             [&](rg::RenderGraphBuilder& builder) {
                 builder.Read(transHandle);
+                if (msHandle.IsValid()) builder.Read(msHandle);
                 builder.SetColorTarget(outSkyViewLUT, rhi::LoadOp::DontCare);
             },
-            [this, &sunLight, observerAltitude, transLut, transHandle, rebuildTransmittance](const rg::RenderGraphContext& ctx) {
+            [this, &sunLight, observerAltitude, transLut, transHandle, msHandle, rebuildTransmittance](const rg::RenderGraphContext& ctx) {
                 rhi::RHICommandList& cmd = ctx.GetCommandList();
                 cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
                 cmd.SetBlendState({ false });
@@ -332,11 +387,15 @@ void SkyAtmosphere::AddLUTPasses(
                 rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
                 cmd.BindShader(m_skyShader);
                 cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
-                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
                 cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, ctx.GetTexture(transHandle));
                 cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
                 cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
                 cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+                cmd.BindTexture(
+                    ShaderBindings::SkyPass::kMultiScatteringLUT,
+                    msHandle.IsValid() ? ctx.GetTexture(msHandle) : m_dummyLut2D
+                );
                 cmd.Draw(3);
                 if (!rebuildTransmittance) {
                     sunLight.UpdateColorFromTransmittanceLUT(
@@ -364,6 +423,7 @@ rg::RGTextureHandle SkyAtmosphere::AddAerialPerspectivePass(
     Camera& camera,
     const SunLight& sunLight,
     rg::RGTextureHandle transmittanceLUT,
+    rg::RGTextureHandle multiScatteringLUT,
     rg::RGTextureHandle skyViewLUT,
     rg::RGTextureHandle terrainShadow,
     const glm::mat4& terrainShadowVP,
@@ -403,6 +463,7 @@ rg::RGTextureHandle SkyAtmosphere::AddAerialPerspectivePass(
         "SkyAtmosphere/AerialPerspective3D",
         [&](rg::RenderGraphBuilder& builder) {
             if (transmittanceLUT.IsValid()) builder.Read(transmittanceLUT);
+            if (multiScatteringLUT.IsValid()) builder.Read(multiScatteringLUT);
             if (skyViewLUT.IsValid()) builder.Read(skyViewLUT);
             if (terrainShadow.IsValid()) builder.Read(terrainShadow);
             if (useCloud) builder.Read(cloudShadow);
@@ -449,6 +510,10 @@ rg::RGTextureHandle SkyAtmosphere::AddAerialPerspectivePass(
             );
             cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, shadowRhi.IsValid() ? shadowRhi : m_dummyShadowDepth);
             cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, cloudRhi.IsValid() ? cloudRhi : m_dummyCloudShadowArray);
+            cmd.BindTexture(
+                ShaderBindings::SkyPass::kMultiScatteringLUT,
+                multiScatteringLUT.IsValid() ? ctx.GetTexture(multiScatteringLUT) : m_dummyLut2D
+            );
 
             for (uint32_t slice = 0; slice < size; ++slice) {
                 rhi::RenderingAttachmentDesc colorAtt{};
@@ -465,7 +530,7 @@ rg::RGTextureHandle SkyAtmosphere::AddAerialPerspectivePass(
 
                 const SkyPushData push{ /*mode=*/3, static_cast<int32_t>(slice), /*outputLinear=*/1, 0 };
                 cmd.BeginRendering(renderInfo);
-                cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+                cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
                 cmd.Draw(3);
                 cmd.EndRendering();
             }
@@ -487,13 +552,14 @@ void SkyAtmosphere::RecordSkyDraw(
     const glm::mat4* cloudShadowVPs,
     float cloudDepthRange,
     float cloudStrength,
-    bool isIBLBake
+    bool isIBLBake,
+    bool depthTestAtFarPlane
 ) {
     EnsureResourcesInitialized();
     rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
     rhi::ScopedDebugLabel label(cmd, "SkyAtmosphere/Sky");
 
-    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetDepthState({ depthTestAtFarPlane, false, depthTestAtFarPlane ? rhi::CompareOp::LessEqual : rhi::CompareOp::Less, false });
     cmd.SetBlendState({ false });
     cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
     cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
@@ -518,9 +584,10 @@ void SkyAtmosphere::RecordSkyDraw(
     rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
     cmd.BindShader(m_skyShader);
     cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
-    cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+    cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
 
     const LUT* transmittanceLUT = GetLUT("transmittance_lut.png");
+    const LUT* multiScatteringLUT = GetLUT("multi_scattering_lut.png");
     const LUT* skyViewLUT = GetLUT("sky_view_lut.png");
     cmd.BindTexture(
         ShaderBindings::SkyPass::kTransmittanceLUT,
@@ -532,6 +599,10 @@ void SkyAtmosphere::RecordSkyDraw(
     );
     cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, terrainShadow.IsValid() ? terrainShadow : m_dummyShadowDepth);
     cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, (useCloud && cloudShadow.IsValid()) ? cloudShadow : m_dummyCloudShadowArray);
+    cmd.BindTexture(
+        ShaderBindings::SkyPass::kMultiScatteringLUT,
+        (multiScatteringLUT && multiScatteringLUT->IsValid()) ? multiScatteringLUT->GetTextureHandle() : m_dummyLut2D
+    );
 
     cmd.Draw(3);
 }
@@ -575,11 +646,69 @@ void SkyAtmosphere::RenderTransmittanceLUT(const SunLight& sunLight) {
     rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
     cmd.BindShader(m_skyShader);
     cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
-    cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+    cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
     cmd.BindTexture(ShaderBindings::SkyPass::kTransmittanceLUT, m_dummyLut2D);
     cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
     cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
     cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+    cmd.BindTexture(ShaderBindings::SkyPass::kMultiScatteringLUT, m_dummyLut2D);
+    cmd.Draw(3);
+    cmd.EndRendering();
+    cmd.Barrier({
+        lut->GetTextureHandle(),
+        rhi::PipelineStage::ColorAttachmentOutput,
+        rhi::AccessFlags::ColorAttachmentWrite,
+        rhi::PipelineStage::FragmentShader,
+        rhi::AccessFlags::ShaderSampledRead,
+        rhi::TextureLayout::General,
+        rhi::TextureLayout::General
+    });
+}
+
+void SkyAtmosphere::RenderMultiScatteringLUT(const SunLight& sunLight) {
+    EnsureResourcesInitialized();
+    LUT* lut = GetLUT("multi_scattering_lut.png");
+    if (!lut) return;
+    lut->Allocate();
+    if (!lut->IsValid()) return;
+
+    rhi::RHICommandList& cmd = rhi::GetDevice().GetImmediateCommandList();
+    rhi::ScopedDebugLabel label(cmd, lut->GetName().c_str());
+
+    rhi::RenderingAttachmentDesc colorAtt{};
+    colorAtt.texture = lut->GetTextureHandle();
+    colorAtt.loadOp = rhi::LoadOp::DontCare;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+
+    rhi::RenderingInfo renderInfo{};
+    renderInfo.renderArea = { 0, 0, static_cast<uint32_t>(lut->GetWidth()), static_cast<uint32_t>(lut->GetHeight()) };
+    renderInfo.colorAttachments = { colorAtt };
+
+    cmd.BeginRendering(renderInfo);
+    cmd.SetDepthState({ false, false, rhi::CompareOp::Less, false });
+    cmd.SetBlendState({ false });
+    cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
+    cmd.SetColorWriteMask({ true, true, true, true });
+    cmd.SetScissor(false);
+    cmd.SetPrimitiveTopology(rhi::PrimitiveTopology::TriangleList);
+    cmd.BindVertexBuffer(0, {});
+
+    const SkyAtmosphereUBO ubo = BuildBaseSkyUBO(parameters, sunLight);
+    const SkyPushData push{ /*mode=*/4, /*sliceId=*/0, /*outputLinear=*/1, 0 };
+    const LUT* transmittanceLUT = GetLUT("transmittance_lut.png");
+
+    rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
+    cmd.BindShader(m_skyShader);
+    cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
+    cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
+    cmd.BindTexture(
+        ShaderBindings::SkyPass::kTransmittanceLUT,
+        (transmittanceLUT && transmittanceLUT->IsValid()) ? transmittanceLUT->GetTextureHandle() : m_dummyLut2D
+    );
+    cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
+    cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
+    cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+    cmd.BindTexture(ShaderBindings::SkyPass::kMultiScatteringLUT, m_dummyLut2D);
     cmd.Draw(3);
     cmd.EndRendering();
     cmd.Barrier({
@@ -624,11 +753,12 @@ void SkyAtmosphere::RenderSkyViewLUT(const SunLight& sunLight) {
     const SkyAtmosphereUBO ubo = BuildBaseSkyUBO(parameters, sunLight);
     const SkyPushData push{ /*mode=*/2, /*sliceId=*/0, /*outputLinear=*/1, 0 };
     const LUT* transmittanceLUT = GetLUT("transmittance_lut.png");
+    const LUT* multiScatteringLUT = GetLUT("multi_scattering_lut.png");
 
     rhi::GetDevice().UpdateBuffer(m_skyUbo, 0, sizeof(ubo), &ubo);
     cmd.BindShader(m_skyShader);
     cmd.BindUniformBuffer(1, m_skyUbo, 0, sizeof(ubo));
-    cmd.PushConstants(rhi::ShaderStage::Fragment, &push, sizeof(push));
+    cmd.PushConstants(rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment, &push, sizeof(push));
     cmd.BindTexture(
         ShaderBindings::SkyPass::kTransmittanceLUT,
         (transmittanceLUT && transmittanceLUT->IsValid()) ? transmittanceLUT->GetTextureHandle() : m_dummyLut2D
@@ -636,6 +766,10 @@ void SkyAtmosphere::RenderSkyViewLUT(const SunLight& sunLight) {
     cmd.BindTexture(ShaderBindings::SkyPass::kSkyViewLUT, m_dummyLut2D);
     cmd.BindTexture(ShaderBindings::SkyPass::kTerrainShadow, m_dummyShadowDepth);
     cmd.BindTexture(ShaderBindings::SkyPass::kCloudShadowCSM, m_dummyCloudShadowArray);
+    cmd.BindTexture(
+        ShaderBindings::SkyPass::kMultiScatteringLUT,
+        (multiScatteringLUT && multiScatteringLUT->IsValid()) ? multiScatteringLUT->GetTextureHandle() : m_dummyLut2D
+    );
     cmd.Draw(3);
     cmd.EndRendering();
     cmd.Barrier({
@@ -651,6 +785,11 @@ void SkyAtmosphere::RenderSkyViewLUT(const SunLight& sunLight) {
 
 bool SkyAtmosphere::SaveTransmittanceLUT(const std::string& outputPath) const {
     const LUT* lut = GetLUT("transmittance_lut.png");
+    return lut && lut->Save("./generated/LUT/" + outputPath);
+}
+
+bool SkyAtmosphere::SaveMultiScatteringLUT(const std::string& outputPath) const {
+    const LUT* lut = GetLUT("multi_scattering_lut.png");
     return lut && lut->Save("./generated/LUT/" + outputPath);
 }
 

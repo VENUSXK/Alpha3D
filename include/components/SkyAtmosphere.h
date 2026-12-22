@@ -37,7 +37,8 @@ struct SkyAtmosphereParams {
     float mieHeight = 1200.0f;
     float absorptionHeight = 30000.0f;
     float absorptionFalloff = 4000.0f;
-    float mieG = 0.5f;
+    float mieG = 0.8f;
+    float coronaStrength = 0.15f;
 
     float exposure = 1.0f;
     float gamma = 2.2f;
@@ -46,6 +47,8 @@ struct SkyAtmosphereParams {
     int lightSteps = 8;
 
     bool useTransmittanceLUT = true;
+    bool useMultiScatteringLUT = true;
+    float multiScatteringFactor = 1.0f;
     bool useSkyViewLUT = true;
     int transmittanceLUTSteps = 64;
 
@@ -77,6 +80,7 @@ public:
     void ImportLUTs(
         rg::RenderGraph& graph,
         rg::RGTextureHandle& outTransmittanceLUT,
+        rg::RGTextureHandle& outMultiScatteringLUT,
         rg::RGTextureHandle& outSkyViewLUT
     );
 
@@ -86,6 +90,7 @@ public:
         float observerAltitude,
         bool forceRefresh,
         rg::RGTextureHandle& outTransmittanceLUT,
+        rg::RGTextureHandle& outMultiScatteringLUT,
         rg::RGTextureHandle& outSkyViewLUT
     );
 
@@ -94,6 +99,7 @@ public:
         Camera& camera,
         const SunLight& sunLight,
         rg::RGTextureHandle transmittanceLUT,
+        rg::RGTextureHandle multiScatteringLUT,
         rg::RGTextureHandle skyViewLUT,
         rg::RGTextureHandle terrainShadow,
         const glm::mat4& terrainShadowVP,
@@ -116,15 +122,18 @@ public:
         const glm::mat4* cloudShadowVPs,
         float cloudDepthRange,
         float cloudStrength,
-        bool isIBLBake = false
+        bool isIBLBake = false,
+        bool depthTestAtFarPlane = false
     );
 
     SkyAtmosphereParams parameters;
 
     void RenderTransmittanceLUT(const SunLight& sunLight);
+    void RenderMultiScatteringLUT(const SunLight& sunLight);
     void RenderSkyViewLUT(const SunLight& sunLight);
     const LUT* GetTransmittanceLUT() const { return GetLUT("transmittance_lut.png"); }
     bool SaveTransmittanceLUT(const std::string& outputPath) const;
+    bool SaveMultiScatteringLUT(const std::string& outputPath) const;
     bool SaveSkyViewLUT(const std::string& outputPath) const;
 
 private:

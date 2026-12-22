@@ -33,6 +33,7 @@ namespace SkyPass {
     constexpr uint32_t kSkyViewLUT           = 1;
     constexpr uint32_t kTerrainShadow        = 2;
     constexpr uint32_t kCloudShadowCSM       = 3;
+    constexpr uint32_t kMultiScatteringLUT   = 4;
 } // namespace SkyPass
 
 namespace CloudPass {
@@ -42,6 +43,9 @@ namespace CloudPass {
     constexpr uint32_t kHeightLUT2D          = 3;
     constexpr uint32_t kAerialPerspective3D  = 4;
     constexpr uint32_t kSkyIrradianceArray   = 5;
+    constexpr uint32_t kSceneDepth           = 6;
+    constexpr uint32_t kCompositeCloudHalf   = 0;
+    constexpr uint32_t kCompositeSceneDepth  = 1;
 } // namespace CloudPass
 
 namespace GodRaysPass {

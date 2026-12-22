@@ -43,6 +43,7 @@ public:
         const SunLight& referenceSun,
         Camera& camera,
         rg::RGTextureHandle rgTransmittanceLUT,
+        rg::RGTextureHandle rgMultiScatteringLUT,
         rg::RGTextureHandle rgSkyViewLUT,
         rg::RGTextureHandle& outSkyIrradianceArray,
         rg::RGTextureHandle& outSkyPrefilterArray
