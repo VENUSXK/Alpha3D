@@ -274,7 +274,8 @@ float SampleShadowCascade(
     if (any(shadowCoordinates.xy < float2(0.0)) || any(shadowCoordinates.xy > float2(1.0))) return 1.0;
     if (shadowCoordinates.z <= 0.0 || shadowCoordinates.z >= 1.0) return 1.0;
 
-    float depthBias = max(0.0004 * (1.0 - NdotL), 0.00008);
+    float worldBias = max(sp.texelSizes[cascade] * (1.25 * (1.0 - NdotL) + 0.25), 0.02);
+    float depthBias = worldBias / max(sp.depthRanges[cascade], 1.0);
     uint mw = 1, mh = 1, ml = 1;
     surfaceShadowMap.GetDimensions(mw, mh, ml);
     float2 texelSize = 1.0 / float2(float(mw), float(mh));
@@ -300,26 +301,29 @@ public float EvaluateSurfaceShadow(
 ) {
     float visibility = 1.0;
     if (sp.useSurfaceShadow != 0) {
-        float viewDist = length(worldPosition - cameraPos);
-        int cascade = SURFACE_SHADOW_CASCADES - 1;
+        // Select the finest cascade whose light-space projection strictly contains worldPosition.
+        // Cascades 0..2 cover near/mid camera frusta; Cascade 3 covers the entire world-space terrain.
+        int cascade = -1;
+        float edgeCoord = 0.0;
         for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
-            if (viewDist < sp.splits[c]) {
+            float4 spClip = mul(sp.viewProjections[c], float4(worldPosition, 1.0));
+            float3 spNdc = spClip.xyz / spClip.w;
+            float maxXY = max(abs(spNdc.x), abs(spNdc.y));
+            float limit = (c < SURFACE_SHADOW_CASCADES - 1) ? 0.96 : 1.0;
+            if (maxXY <= limit && spNdc.z > 0.0 && spNdc.z < 1.0) {
                 cascade = c;
+                edgeCoord = maxXY / limit;
                 break;
             }
         }
 
-        if (viewDist < sp.splits[SURFACE_SHADOW_CASCADES - 1]) {
+        if (cascade >= 0) {
             visibility = SampleShadowCascade(sp, surfaceShadowMap, fragCoordXY, cascade, worldPosition, normal, lightDir);
 
-            float splitFar = sp.splits[cascade];
-            float splitNear = cascade > 0 ? sp.splits[cascade - 1] : 0.0;
-            float blendStart = lerp(splitNear, splitFar, 0.85);
-            if (viewDist > blendStart) {
-                float blendFactor = clamp((viewDist - blendStart) / max(splitFar - blendStart, 1e-4), 0.0, 1.0);
-                float nextShadow = (cascade + 1 < SURFACE_SHADOW_CASCADES)
-                    ? SampleShadowCascade(sp, surfaceShadowMap, fragCoordXY, cascade + 1, worldPosition, normal, lightDir)
-                    : 1.0;
+            // Smoothly blend outer 15% margin of cascades 0..2 into the next coarser cascade (no far cutoff on cascade 3)
+            if (cascade < SURFACE_SHADOW_CASCADES - 1 && edgeCoord > 0.85) {
+                float blendFactor = clamp((edgeCoord - 0.85) / 0.15, 0.0, 1.0);
+                float nextShadow = SampleShadowCascade(sp, surfaceShadowMap, fragCoordXY, cascade + 1, worldPosition, normal, lightDir);
                 visibility = lerp(visibility, nextShadow, blendFactor);
             }
         }

@@ -226,11 +226,24 @@ void Scene::BuildRenderGraph(
     );
     const glm::mat4 shadowViewProjection = shadowProjection * shadowView;
 
-    // 4-Cascade CSM fitted to camera sub-frusta with texel snapping to prevent shimmering
-    constexpr std::array<float, SURFACE_SHADOW_CASCADES> cascadeSplits = { 30.0f, 120.0f, 500.0f, 2500.0f };
+    // 4-Cascade CSM:
+    // - Cascades 0..2 fit camera sub-frusta with world-anchored texel snapping & full-scene upstream Z bounds
+    //   so distant mountains never clip behind the near plane (preventing circular shadow holes around the camera).
+    // - Cascade 3 locks directly to the full world-space terrain bounds (view-independent far-field mountain shadows).
+    constexpr std::array<float, SURFACE_SHADOW_CASCADES> cascadeSplits = { 35.0f, 160.0f, 700.0f, 10000.0f };
     std::array<glm::mat4, SURFACE_SHADOW_CASCADES> surfaceShadowMatrices{};
     std::array<float, SURFACE_SHADOW_CASCADES> surfaceShadowTexelSizes{};
     std::array<float, SURFACE_SHADOW_CASCADES> surfaceShadowDepthRanges{};
+
+    const float lightEyeDist = glm::length(shadowCenter) + shadowRadius + shadowMargin + 200.0f;
+    const glm::mat4 csmLightView = glm::lookAt(sunDirection * lightEyeDist, glm::vec3(0.0f), shadowUp);
+    glm::vec3 sceneMinLS(std::numeric_limits<float>::max());
+    glm::vec3 sceneMaxLS(-std::numeric_limits<float>::max());
+    for (const glm::vec3& corner : shadowCorners) {
+        const glm::vec3 lp = glm::vec3(csmLightView * glm::vec4(corner, 1.0f));
+        sceneMinLS = glm::min(sceneMinLS, lp);
+        sceneMaxLS = glm::max(sceneMaxLS, lp);
+    }
 
     const glm::mat4 camProj = camera.GetProjection();
     const float aspect = (glm::abs(camProj[0][0]) > 1e-6f) ? (camProj[1][1] / camProj[0][0]) : 1.0f;
@@ -239,6 +252,34 @@ void Scene::BuildRenderGraph(
 
     float prevSplit = 0.1f;
     for (int c = 0; c < SURFACE_SHADOW_CASCADES; ++c) {
+        if (c == SURFACE_SHADOW_CASCADES - 1) {
+            // World-space full-terrain cascade: completely independent of camera position & orientation
+            const float sceneWidthLS  = (sceneMaxLS.x - sceneMinLS.x) + shadowMargin * 2.0f;
+            const float sceneHeightLS = (sceneMaxLS.y - sceneMinLS.y) + shadowMargin * 2.0f;
+            const float sceneExtentLS = glm::max(sceneWidthLS, sceneHeightLS);
+            const float halfExtent    = sceneExtentLS * 0.5f;
+            const float texelWorldSize = sceneExtentLS / static_cast<float>(surfaceShadowSize);
+
+            glm::vec2 sceneCenterXY(
+                0.5f * (sceneMinLS.x + sceneMaxLS.x),
+                0.5f * (sceneMinLS.y + sceneMaxLS.y)
+            );
+            sceneCenterXY.x = glm::floor(sceneCenterXY.x / texelWorldSize) * texelWorldSize;
+            sceneCenterXY.y = glm::floor(sceneCenterXY.y / texelWorldSize) * texelWorldSize;
+
+            const float cascadeNear = glm::max(0.1f, -sceneMaxLS.z - shadowMargin);
+            const float cascadeFar  = -sceneMinLS.z + shadowMargin;
+            surfaceShadowTexelSizes[c] = texelWorldSize;
+            surfaceShadowDepthRanges[c] = cascadeFar - cascadeNear;
+            const glm::mat4 lightProj = glm::ortho(
+                sceneCenterXY.x - halfExtent, sceneCenterXY.x + halfExtent,
+                sceneCenterXY.y - halfExtent, sceneCenterXY.y + halfExtent,
+                cascadeNear, cascadeFar
+            );
+            surfaceShadowMatrices[c] = lightProj * csmLightView;
+            continue;
+        }
+
         const float splitFar = cascadeSplits[c];
         const glm::mat4 subProj = glm::perspective(fovRad, aspect, prevSplit, splitFar);
         const glm::mat4 invSubVP = glm::inverse(subProj * camView);
@@ -267,21 +308,21 @@ void Scene::BuildRenderGraph(
         const float texelWorldSize = (cascadeRadius * 2.0f) / static_cast<float>(surfaceShadowSize);
         surfaceShadowTexelSizes[c] = texelWorldSize;
 
-        const float zBackPull = 2000.0f;
-        const glm::mat4 lightView = glm::lookAt(frustumCenter + sunDirection * (cascadeRadius + zBackPull), frustumCenter, shadowUp);
-        glm::vec4 centerLS = lightView * glm::vec4(frustumCenter, 1.0f);
+        // Project into world-anchored csmLightView and snap X/Y to exact world-space texel grid
+        glm::vec3 centerLS = glm::vec3(csmLightView * glm::vec4(frustumCenter, 1.0f));
         centerLS.x = glm::floor(centerLS.x / texelWorldSize) * texelWorldSize;
         centerLS.y = glm::floor(centerLS.y / texelWorldSize) * texelWorldSize;
 
-        const float cascadeNear = 0.1f;
-        const float cascadeFar = zBackPull + cascadeRadius * 2.0f + 500.0f;
+        // Extend Z near/far to cover the entire upstream mountain range + cascade receivers
+        const float cascadeNear = glm::max(0.1f, glm::min(-sceneMaxLS.z, -(centerLS.z + cascadeRadius)) - shadowMargin);
+        const float cascadeFar  = glm::max(-sceneMinLS.z, -(centerLS.z - cascadeRadius)) + shadowMargin;
         surfaceShadowDepthRanges[c] = cascadeFar - cascadeNear;
         const glm::mat4 lightProj = glm::ortho(
             centerLS.x - cascadeRadius, centerLS.x + cascadeRadius,
             centerLS.y - cascadeRadius, centerLS.y + cascadeRadius,
             cascadeNear, cascadeFar
         );
-        surfaceShadowMatrices[c] = lightProj * lightView;
+        surfaceShadowMatrices[c] = lightProj * csmLightView;
         prevSplit = splitFar;
     }
 
@@ -313,8 +354,8 @@ void Scene::BuildRenderGraph(
     terrainShadowDesc.defaultSampler.compareOp = rhi::CompareOp::LessEqual;
     const rg::RGTextureHandle rgTerrainShadow = graph.CreateTexture("SunTerrainShadow", terrainShadowDesc);
 
-    auto recordShadowDraws = [this](rhi::RHICommandList& cmd, const glm::mat4& vp, const glm::vec4& emitter) {
-        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
+    auto recordShadowDraws = [this](rhi::RHICommandList& cmd, const glm::mat4& vp, const glm::vec4& emitter, bool depthClamp = false) {
+        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, depthClamp });
         cmd.SetBlendState({ false });
         cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, true, 2.0f, 4.0f });
         cmd.SetScissor(false);
@@ -328,6 +369,7 @@ void Scene::BuildRenderGraph(
             if (object->GetName() == "cloudVolume") continue;
             object->DrawShadow(cmd);
         }
+        cmd.SetDepthState({ true, true, rhi::CompareOp::Less, false });
         cmd.SetRasterState({ rhi::CullMode::None, rhi::FrontFace::CounterClockwise, false, 0.0f, 0.0f });
     };
 
@@ -337,7 +379,7 @@ void Scene::BuildRenderGraph(
             builder.SetDepthTarget(rgTerrainShadow, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store);
         },
         [=](const rg::RenderGraphContext& ctx) {
-            recordShadowDraws(ctx.GetCommandList(), shadowViewProjection, glm::vec4(0.0f));
+            recordShadowDraws(ctx.GetCommandList(), shadowViewProjection, glm::vec4(0.0f), true);
         }
     );
 
@@ -365,7 +407,7 @@ void Scene::BuildRenderGraph(
                 builder.SetDepthTarget(rgSurfaceCSM, rhi::LoadOp::Clear, 1.0f, rhi::StoreOp::Store, 0, cascade, true);
             },
             [=](const rg::RenderGraphContext& ctx) {
-                recordShadowDraws(ctx.GetCommandList(), cascadeVP, glm::vec4(0.0f));
+                recordShadowDraws(ctx.GetCommandList(), cascadeVP, glm::vec4(0.0f), true);
             }
         );
     }
